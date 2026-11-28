@@ -5302,6 +5302,115 @@ fn e2e_builtin_allow_git_fetch_prune_not_blessed() {
     );
 }
 
+// ── blessed allow-list dangerous-flag carve-outs (issue #328) ────────────────
+// `git grep -O`/`--open-files-in-pager` opens matched files in an arbitrary
+// pager program (command execution). `git log/diff/show --output=<file>`
+// writes to an attacker-chosen path (arbitrary file write). Both must fall
+// out of the blessed allow-list even though the base verb is otherwise
+// silently allowed; the plain (flag-free) forms must stay silently allowed.
+
+#[test]
+fn e2e_builtin_allow_git_grep_open_files_in_pager_not_blessed() {
+    let out = run(&bash("git grep --open-files-in-pager=/bin/sh foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git grep --open-files-in-pager must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_dash_o_shortform_not_blessed() {
+    let out = run(&bash("git grep -Oless foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git grep -O<pager> must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_plain_passes() {
+    let out = run(&bash("git grep foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "plain git grep must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_log_output_flag_not_blessed() {
+    let out = run(&bash("git log --output=/tmp/pwned.txt"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git log --output=<file> must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_show_output_flag_not_blessed() {
+    let out = run(&bash("git show HEAD --output=/tmp/pwned.txt"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git show --output=<file> must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_diff_output_flag_not_blessed() {
+    let out = run(&bash("git diff --output=/tmp/pwned.txt"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git diff --output=<file> must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_log_plain_passes() {
+    let out = run(&bash("git log"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "plain git log must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_show_plain_passes() {
+    let out = run(&bash("git show HEAD"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "plain git show must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_diff_plain_passes() {
+    let out = run(&bash("git diff"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "plain git diff must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_log_output_indicator_flag_unaffected() {
+    // --output-indicator-* is a distinct, safe flag family that must not be
+    // caught by the --output=<file> exclude regex.
+    let out = run(&bash("git log --output-indicator-new=X"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git log --output-indicator-new must pass silently: {out}"
+    );
+}
+
 // ── crontab false positive regression (issue #231) ───────────────────────────
 
 #[test]

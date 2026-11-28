@@ -763,9 +763,20 @@ fn maybe_append_ask_tip(reason: &str) -> String {
 /// decision output) paired with the case-insensitive `Regex` used to test
 /// commands against it. Public so fuzz targets and benchmarks can construct
 /// and exercise patterns directly without going through the CLI.
+///
+/// `exclude` is an optional second regex, builtin-only (issue #328): the
+/// `regex` crate has no lookahead/lookaround support, so a single regex
+/// can't express "matches the blessed verb, but NOT when this dangerous
+/// flag is also present" in one shot. `exclude` lets a blessed pattern stay
+/// broad on the safe verb while still falling through to the normal
+/// ask/deny tiers whenever a carve-out flag (e.g. `git grep
+/// --open-files-in-pager=<cmd>`, which runs an arbitrary program, or `git
+/// log/diff/show --output=<file>`, which writes an arbitrary file) shows up
+/// in the same command.
 pub struct Pattern {
     label: String,
     re: Regex,
+    exclude: Option<Regex>,
 }
 
 impl Pattern {
@@ -774,6 +785,22 @@ impl Pattern {
             label: label.to_string(),
             re: Regex::new(&format!("(?i){}", pat))
                 .unwrap_or_else(|e| panic!("invalid built-in pattern '{}': {}", pat, e)),
+            exclude: None,
+        }
+    }
+
+    /// Like [`Pattern::builtin`], but the match is suppressed whenever
+    /// `exclude_pat` also matches the text — used to carve dangerous flags
+    /// out of an otherwise-blessed command (see the `exclude` field docs).
+    fn builtin_excluding(label: &str, pat: &str, exclude_pat: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            re: Regex::new(&format!("(?i){}", pat))
+                .unwrap_or_else(|e| panic!("invalid built-in pattern '{}': {}", pat, e)),
+            exclude: Some(
+                Regex::new(&format!("(?i){}", exclude_pat))
+                    .unwrap_or_else(|e| panic!("invalid exclude pattern '{}': {}", exclude_pat, e)),
+            ),
         }
     }
 
@@ -781,11 +808,12 @@ impl Pattern {
         Regex::new(&format!("(?i){}", raw)).ok().map(|re| Self {
             label: raw.to_string(),
             re,
+            exclude: None,
         })
     }
 
     fn matches(&self, text: &str) -> bool {
-        self.re.is_match(text)
+        self.re.is_match(text) && !self.exclude.as_ref().is_some_and(|ex| ex.is_match(text))
     }
 }
 
@@ -1689,9 +1717,13 @@ fn builtin_allow() -> Vec<Pattern> {
         // since no ask/deny pattern matches it.
         // `remote` and `tag` are excluded — no safe read-only subset worth adding.
         // `fetch` is handled separately below — bare/remote-only forms only.
+        // `grep` is handled separately below — `-O`/`--open-files-in-pager` runs
+        // an arbitrary program and must not share this blessed group (issue #328).
+        // `log`/`diff`/`show` are also handled separately below — their
+        // `--output=<file>` flag writes to an attacker-chosen path.
         (
             "git read-only",
-            r"^git\s+(log|diff|status|show|ls-files|describe|shortlog|blame|grep|rev-parse|rev-list|cat-file|for-each-ref)\b",
+            r"^git\s+(status|ls-files|describe|shortlog|blame|rev-parse|rev-list|cat-file|for-each-ref)\b",
         ),
         // git fetch: allow bare form and fetch <remote> only.
         // Flags like --prune/--force silently delete remote-tracking refs; forced
@@ -1715,7 +1747,25 @@ fn builtin_allow() -> Vec<Pattern> {
         // jq: pure data transform, never destructive.
         ("jq", r"^jq\b"),
     ];
-    specs.iter().map(|(l, p)| Pattern::builtin(l, p)).collect()
+    let mut patterns: Vec<Pattern> = specs.iter().map(|(l, p)| Pattern::builtin(l, p)).collect();
+
+    // `git log`/`diff`/`show --output=<file>` writes arbitrary content to an
+    // attacker-chosen path (issue #328) — narrow the blessed group above to
+    // exclude it rather than suppressing those verbs' blessed status entirely.
+    patterns.push(Pattern::builtin_excluding(
+        "git read-only output-flag excluded",
+        r"^git\s+(log|diff|show)\b",
+        r"--output(?:=|\s|$)",
+    ));
+    // `git grep` is blessed for a bare pattern search, but `-O`/
+    // `--open-files-in-pager[=<pager>]` opens matched files in an arbitrary
+    // pager program — i.e. runs an arbitrary command (issue #328).
+    patterns.push(Pattern::builtin_excluding(
+        "git grep",
+        r"^git\s+grep\b",
+        r"(?:^|\s)-O|--open-files-in-pager",
+    ));
+    patterns
 }
 
 // ─── User pattern files ───────────────────────────────────────────────────────
@@ -1754,6 +1804,7 @@ fn load_patterns(path: &PathBuf) -> Vec<Pattern> {
             Ok(re) => patterns.push(Pattern {
                 label: trimmed.to_string(),
                 re,
+                exclude: None,
             }),
             Err(e) => {
                 eprintln!(
@@ -8886,6 +8937,7 @@ mod tests {
         Pattern {
             label: pat.to_string(),
             re: regex::Regex::new(&format!("(?i){}", regex::escape(pat))).unwrap(),
+            exclude: None,
         }
     }
 
@@ -16960,6 +17012,107 @@ mod tests {
         let al = builtin_allow();
         let not_allowed = !al.iter().any(|p| p.matches("git push origin main"));
         assert!(not_allowed, "git push origin main must not be blessed");
+    }
+
+    // ── blessed allow-list dangerous-flag carve-outs (issue #328) ──────────────
+    // `git grep -O`/`--open-files-in-pager` opens matched files in an arbitrary
+    // pager program (command execution). `git log/diff/show --output=<file>`
+    // writes to an attacker-chosen path (arbitrary file write). Both flags must
+    // fall out of the blessed allow-list even though the base verb is blessed,
+    // while the plain (flag-free) forms stay blessed.
+
+    #[test]
+    fn builtin_allow_git_grep_open_files_in_pager_longform_not_blessed() {
+        let al = builtin_allow();
+        let not_allowed = !al
+            .iter()
+            .any(|p| p.matches("git grep --open-files-in-pager=/bin/sh foo"));
+        assert!(
+            not_allowed,
+            "git grep --open-files-in-pager must not be blessed"
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_dash_o_shortform_not_blessed() {
+        let al = builtin_allow();
+        let not_allowed = !al.iter().any(|p| p.matches("git grep -Oless foo"));
+        assert!(not_allowed, "git grep -O<pager> must not be blessed");
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_plain_still_blessed() {
+        let al = builtin_allow();
+        assert!(
+            al.iter().any(|p| p.matches("git grep foo")),
+            "plain git grep must stay blessed"
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_log_output_flag_not_blessed() {
+        let al = builtin_allow();
+        let not_allowed = !al
+            .iter()
+            .any(|p| p.matches("git log --output=/tmp/pwned.txt"));
+        assert!(not_allowed, "git log --output=<file> must not be blessed");
+    }
+
+    #[test]
+    fn builtin_allow_git_show_output_flag_not_blessed() {
+        let al = builtin_allow();
+        let not_allowed = !al
+            .iter()
+            .any(|p| p.matches("git show HEAD --output=/tmp/pwned.txt"));
+        assert!(not_allowed, "git show --output=<file> must not be blessed");
+    }
+
+    #[test]
+    fn builtin_allow_git_diff_output_flag_not_blessed() {
+        let al = builtin_allow();
+        let not_allowed = !al
+            .iter()
+            .any(|p| p.matches("git diff --output=/tmp/pwned.txt"));
+        assert!(not_allowed, "git diff --output=<file> must not be blessed");
+    }
+
+    #[test]
+    fn builtin_allow_git_log_plain_still_blessed() {
+        let al = builtin_allow();
+        assert!(
+            al.iter().any(|p| p.matches("git log")),
+            "plain git log must stay blessed"
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_show_plain_still_blessed() {
+        let al = builtin_allow();
+        assert!(
+            al.iter().any(|p| p.matches("git show HEAD")),
+            "plain git show must stay blessed"
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_diff_plain_still_blessed() {
+        let al = builtin_allow();
+        assert!(
+            al.iter().any(|p| p.matches("git diff")),
+            "plain git diff must stay blessed"
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_log_output_indicator_flag_unaffected() {
+        // --output-indicator-* is a distinct, safe flag family that must not
+        // be caught by the --output=<file> exclude regex.
+        let al = builtin_allow();
+        assert!(
+            al.iter()
+                .any(|p| p.matches("git log --output-indicator-new=X")),
+            "git log --output-indicator-new must stay blessed"
+        );
     }
 
     #[test]
