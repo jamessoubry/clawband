@@ -5330,6 +5330,31 @@ fn e2e_builtin_allow_git_grep_dash_o_shortform_not_blessed() {
 }
 
 #[test]
+fn e2e_builtin_allow_git_grep_quoted_dash_o_not_blessed() {
+    // The shell strips the quotes before git ever sees the flag — must not
+    // reach ALLOW just because the raw literal text is `'-O...'` instead of
+    // `-O...` (issue #328 follow-up, PR #338 Greptile review).
+    let out = run(&bash("git grep '-O/bin/sh' foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git grep '-O/bin/sh' (quoted) must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_lowercase_o_still_blessed() {
+    // `-o` ("print only matching text") is a distinct, safe flag that must
+    // not be caught by the case-sensitive `-O` exclude.
+    let out = run(&bash("git grep -o foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep -o (lowercase) must pass silently: {out}"
+    );
+}
+
+#[test]
 fn e2e_builtin_allow_git_grep_plain_passes() {
     let out = run(&bash("git grep foo"), &[]);
     assert_eq!(
@@ -5346,6 +5371,20 @@ fn e2e_builtin_allow_git_log_output_flag_not_blessed() {
         decision(&out),
         Some("allow"),
         "git log --output=<file> must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_log_quoted_output_flag_not_blessed() {
+    // `--out''put=` is `--output=` once the shell joins the adjacent
+    // empty-quoted segments — must not reach ALLOW just because the raw
+    // literal text never contains the substring `--output` (issue #328
+    // follow-up, PR #338 Greptile review).
+    let out = run(&bash("git log --out''put=/tmp/pwned.txt"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git log --out''put=<file> (split-quoted) must not be silently allowed: {out}"
     );
 }
 

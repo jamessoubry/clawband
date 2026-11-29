@@ -813,8 +813,27 @@ impl Pattern {
     }
 
     fn matches(&self, text: &str) -> bool {
-        self.re.is_match(text) && !self.exclude.as_ref().is_some_and(|ex| ex.is_match(text))
+        self.re.is_match(text)
+            && !self
+                .exclude
+                .as_ref()
+                .is_some_and(|ex| ex.is_match(text) || ex.is_match(&shell_dequote_literal(text)))
     }
+}
+
+/// Strips literal `'` and `"` quote characters from `s`, leaving their
+/// contents in place — the same transformation the shell performs on quoted
+/// text before a command ever sees its arguments.
+///
+/// `Pattern::matches` uses this (builtin-only, see `exclude`'s doc comment)
+/// so an `exclude` regex is checked against the command the way it will
+/// actually run, not the raw literal text: `git grep '-O/bin/sh' foo` and
+/// `git log --out''put=/tmp/pwned.txt` both carry their dangerous flag past
+/// an exclude regex matched against the raw text, since the shell strips
+/// the quotes before git ever sees the flag but the raw-text regex never
+/// does (found via second-opinion review on PR #338, issue #328).
+fn shell_dequote_literal(s: &str) -> String {
+    s.chars().filter(|&c| c != '\'' && c != '"').collect()
 }
 
 /// A safe-alternative hint for a built-in pattern label, to guide Claude toward
@@ -1760,10 +1779,14 @@ fn builtin_allow() -> Vec<Pattern> {
     // `git grep` is blessed for a bare pattern search, but `-O`/
     // `--open-files-in-pager[=<pager>]` opens matched files in an arbitrary
     // pager program — i.e. runs an arbitrary command (issue #328).
+    // `-O` must stay case-sensitive — `(?-i:-O)` disables the outer `(?i)`
+    // for just that token, same precedent as `git branch -D` elsewhere in
+    // this file — otherwise it also catches lowercase `-o` (git grep's
+    // "print only matching text" flag), which is unrelated and safe.
     patterns.push(Pattern::builtin_excluding(
         "git grep",
         r"^git\s+grep\b",
-        r"(?:^|\s)-O|--open-files-in-pager",
+        r"(?:^|\s)(?-i:-O)|--open-files-in-pager",
     ));
     patterns
 }
@@ -17050,12 +17073,54 @@ mod tests {
     }
 
     #[test]
+    fn builtin_allow_git_grep_quoted_dash_o_not_blessed() {
+        // The shell strips the quotes before git ever sees the flag — the
+        // exclude regex must be checked against the dequoted text, not the
+        // raw literal `'-O...'`, or this reaches ALLOW (issue #328 follow-up,
+        // PR #338 Greptile review).
+        let al = builtin_allow();
+        let not_allowed = !al.iter().any(|p| p.matches("git grep '-O/bin/sh' foo"));
+        assert!(
+            not_allowed,
+            "git grep '-O/bin/sh' (quoted) must not be blessed"
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_lowercase_o_still_blessed() {
+        // `-o` ("print only matching text") is a distinct, safe flag that
+        // must not be caught by the case-sensitive `-O` exclude.
+        let al = builtin_allow();
+        assert!(
+            al.iter().any(|p| p.matches("git grep -o foo")),
+            "git grep -o (lowercase) must stay blessed"
+        );
+    }
+
+    #[test]
     fn builtin_allow_git_log_output_flag_not_blessed() {
         let al = builtin_allow();
         let not_allowed = !al
             .iter()
             .any(|p| p.matches("git log --output=/tmp/pwned.txt"));
         assert!(not_allowed, "git log --output=<file> must not be blessed");
+    }
+
+    #[test]
+    fn builtin_allow_git_log_quoted_output_flag_not_blessed() {
+        // `--out''put=` is `--output=` once the shell joins the adjacent
+        // empty-quoted segments — the raw literal text never contains the
+        // substring `--output`, so the exclude regex must be checked
+        // against the dequoted text (issue #328 follow-up, PR #338
+        // Greptile review).
+        let al = builtin_allow();
+        let not_allowed = !al
+            .iter()
+            .any(|p| p.matches("git log --out''put=/tmp/pwned.txt"));
+        assert!(
+            not_allowed,
+            "git log --out''put=<file> (split-quoted) must not be blessed"
+        );
     }
 
     #[test]
