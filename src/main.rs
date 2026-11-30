@@ -7954,6 +7954,21 @@ fn skip_write_verb_re() -> &'static Regex {
     })
 }
 
+/// A narrow allowlist of dashed options whose value is a read-only match
+/// pattern or list file to read from, never a path the tool writes to —
+/// this is what the `--exclude='.clawband/skip'` exemption in
+/// [`detect_clawband_skip_direct_write`] is meant to cover. Deliberately
+/// does *not* include options like rsync's `--log-file`/`--log-file-format`/
+/// `--out-format`, whose value is a path rsync actually writes/creates
+/// (Greptile review, PR #335, comment 4692642509).
+fn skip_write_exempt_option_re() -> &'static Regex {
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)^--(?:exclude|include)(?:-from)?=|^--filter=|^--files-from="#).unwrap()
+    })
+}
+
 /// Normalizes a `/`-separated path textually — collapsing empty (`//`) and
 /// `.` components, and popping the previous component on `..` — then
 /// reports whether the last two components are exactly `.clawband`/`skip`.
@@ -8012,13 +8027,18 @@ fn detect_clawband_skip_direct_write(segments: &[&str]) -> bool {
                 return false;
             }
             stage.split_whitespace().any(|tok| {
-                // A leading `-`/`--` marks an option flag (e.g. rsync's
-                // `--exclude='.clawband/skip'`), not a file argument — none
-                // of the verbs this check covers take their path operand as
-                // a dashed flag, so skip it rather than let the `=`-split
-                // below mistake a filter *value* for an actual write target
-                // (Greptile review, PR #335 round 4).
-                if tok.starts_with('-') {
+                // A dashed token is usually an option flag, not a file
+                // argument (e.g. rsync's `--exclude='.clawband/skip'`), but
+                // *some* dashed options take a value the tool itself writes
+                // to (rsync's `--log-file`/`--log-file-format`/
+                // `--out-format`) — so only a narrow allowlist of read-only
+                // filter/pattern options is exempted; anything else dashed
+                // still falls through to the `=`-value check below
+                // (Greptile review, PR #335, comment 4692642509 — the prior
+                // blanket `tok.starts_with('-')` skip let
+                // `rsync --log-file=~/.clawband/skip ...` bypass detection
+                // even though rsync writes that path).
+                if tok.starts_with('-') && skip_write_exempt_option_re().is_match(tok) {
                     return false;
                 }
                 // dd's `of=`/`if=` key=value form — take the part after the
@@ -17582,6 +17602,33 @@ mod tests {
             protected_decision(cmd),
             None,
             "an --exclude filter value mentioning the path must not be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_rsync_log_file_write() {
+        // Greptile review, PR #335, comment 4692642509: unlike --exclude,
+        // rsync's --log-file= value is a path rsync actually writes to —
+        // the prior blanket `tok.starts_with('-')` skip let this bypass
+        // detection.
+        let cmd = "rsync --log-file=~/.clawband/skip src/ dest/";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a --log-file= write target must not be exempted like --exclude: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_rsync_out_format_write() {
+        // Same class of finding as --log-file: --out-format= can also be
+        // configured to write to a file via %-escapes, so it must not be
+        // on the read-only filter allowlist either.
+        let cmd = "rsync --out-format=~/.clawband/skip src/ dest/";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a --out-format= write target must not be exempted like --exclude: {cmd}"
         );
     }
 

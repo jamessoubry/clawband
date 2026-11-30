@@ -5733,6 +5733,22 @@ fn e2e_protected_ask_rsync_exclude_mentioning_skip_not_flagged() {
 }
 
 #[test]
+fn e2e_protected_ask_rsync_log_file_write_prompts_in_yolo() {
+    // Greptile review, PR #335, comment 4692642509: unlike --exclude=,
+    // rsync's --log-file= value is a path rsync actually writes to, so it
+    // must not be exempted by the dashed-option allowlist.
+    let out_yolo = run(
+        &bash_yolo("rsync --log-file=~/.clawband/skip src/ dest/"),
+        &[],
+    );
+    assert_eq!(
+        decision(&out_yolo),
+        Some("ask"),
+        "a --log-file= write target must still ask in YOLO mode: {out_yolo}"
+    );
+}
+
+#[test]
 fn e2e_regular_ask_suppressed_in_yolo() {
     // Sanity-check: a command that triggers regular ask (not protected-ask)
     // MUST be suppressed (no output) in YOLO mode.
