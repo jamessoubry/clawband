@@ -7955,17 +7955,32 @@ fn skip_write_verb_re() -> &'static Regex {
 }
 
 /// A narrow allowlist of dashed options whose value is a read-only match
-/// pattern or list file to read from, never a path the tool writes to —
-/// this is what the `--exclude='.clawband/skip'` exemption in
-/// [`detect_clawband_skip_direct_write`] is meant to cover. Deliberately
-/// does *not* include options like rsync's `--log-file`/`--log-file-format`/
-/// `--out-format`, whose value is a path rsync actually writes/creates
-/// (Greptile review, PR #335, comment 4692642509).
+/// pattern/list file to read from, or a pure output *format string*, never a
+/// path the tool itself writes to — this is what the
+/// `--exclude='.clawband/skip'` exemption in [`detect_clawband_skip_direct_write`]
+/// is meant to cover.
+///
+/// `--out-format=`/`--log-file-format=` only control what text rsync prints
+/// (to stdout, or to whatever `--log-file` already points at) about each
+/// transferred file — neither one names a destination rsync creates or
+/// writes to, so they belong on this allowlist (Greptile review, PR #335,
+/// comment 4692711203, correcting an earlier round's finding that wrongly
+/// treated them as write targets).
+///
+/// `--log-file=` itself is NOT on this allowlist — unlike the `-format`
+/// variant, its value genuinely is a path rsync creates/appends to. The two
+/// option names overlap textually (`--log-file` is a prefix of
+/// `--log-file-format`), so the pattern below anchors on the full
+/// `--log-file-format=` token specifically rather than a loose prefix match
+/// that could also match `--log-file=`.
 fn skip_write_exempt_option_re() -> &'static Regex {
     use std::sync::OnceLock;
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)^--(?:exclude|include)(?:-from)?=|^--filter=|^--files-from="#).unwrap()
+        Regex::new(
+            r#"(?i)^--(?:exclude|include)(?:-from)?=|^--filter=|^--files-from=|^--out-format=|^--log-file-format="#,
+        )
+        .unwrap()
     })
 }
 
@@ -8030,14 +8045,18 @@ fn detect_clawband_skip_direct_write(segments: &[&str]) -> bool {
                 // A dashed token is usually an option flag, not a file
                 // argument (e.g. rsync's `--exclude='.clawband/skip'`), but
                 // *some* dashed options take a value the tool itself writes
-                // to (rsync's `--log-file`/`--log-file-format`/
-                // `--out-format`) — so only a narrow allowlist of read-only
-                // filter/pattern options is exempted; anything else dashed
-                // still falls through to the `=`-value check below
-                // (Greptile review, PR #335, comment 4692642509 — the prior
-                // blanket `tok.starts_with('-')` skip let
+                // to (rsync's `--log-file=`) — so only a narrow allowlist of
+                // read-only filter/pattern options, plus pure output
+                // *format strings* (`--out-format=`/`--log-file-format=`,
+                // which control printed/logged text, not a write
+                // destination), is exempted; anything else dashed still
+                // falls through to the `=`-value check below (Greptile
+                // review, PR #335, comment 4692642509 — the prior blanket
+                // `tok.starts_with('-')` skip let
                 // `rsync --log-file=~/.clawband/skip ...` bypass detection
-                // even though rsync writes that path).
+                // even though rsync writes that path; comment 4692711203
+                // then corrected an earlier round that had wrongly treated
+                // `--out-format=`/`--log-file-format=` as write targets).
                 if tok.starts_with('-') && skip_write_exempt_option_re().is_match(tok) {
                     return false;
                 }
@@ -17620,15 +17639,31 @@ mod tests {
     }
 
     #[test]
-    fn protected_ask_catches_rsync_out_format_write() {
-        // Same class of finding as --log-file: --out-format= can also be
-        // configured to write to a file via %-escapes, so it must not be
-        // on the read-only filter allowlist either.
+    fn protected_ask_rsync_out_format_not_flagged() {
+        // Greptile review, PR #335, comment 4692711203: unlike --log-file,
+        // --out-format= only controls a printed/logged *format string* for
+        // each transferred file — it never names a path rsync writes to —
+        // so it belongs on the read-only allowlist alongside --exclude,
+        // correcting an earlier round's finding that wrongly treated it as
+        // a write target.
         let cmd = "rsync --out-format=~/.clawband/skip src/ dest/";
         assert_eq!(
             protected_decision(cmd),
-            Some("protected-ask".to_string()),
-            "a --out-format= write target must not be exempted like --exclude: {cmd}"
+            None,
+            "an --out-format= format string must not be caught like --log-file: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_rsync_log_file_format_not_flagged() {
+        // Same reasoning as --out-format=: --log-file-format= only controls
+        // the text logged to whatever --log-file already points at, so it
+        // is exempted too, despite the textual overlap with --log-file=.
+        let cmd = "rsync --log-file-format=~/.clawband/skip src/ dest/";
+        assert_eq!(
+            protected_decision(cmd),
+            None,
+            "a --log-file-format= format string must not be caught like --log-file: {cmd}"
         );
     }
 
