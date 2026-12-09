@@ -5302,6 +5302,220 @@ fn e2e_builtin_allow_git_fetch_prune_not_blessed() {
     );
 }
 
+// ── blessed allow-list dangerous-flag carve-outs (issue #328) ────────────────
+// `git grep -O`/`--open-files-in-pager` opens matched files in an arbitrary
+// pager program (command execution). `git log/diff/show --output=<file>`
+// writes to an attacker-chosen path (arbitrary file write). Both must fall
+// out of the blessed allow-list even though the base verb is otherwise
+// silently allowed; the plain (flag-free) forms must stay silently allowed.
+
+#[test]
+fn e2e_builtin_allow_git_grep_open_files_in_pager_not_blessed() {
+    let out = run(&bash("git grep --open-files-in-pager=/bin/sh foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git grep --open-files-in-pager must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_dash_o_shortform_not_blessed() {
+    let out = run(&bash("git grep -Oless foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git grep -O<pager> must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_quoted_dash_o_not_blessed() {
+    // The shell strips the quotes before git ever sees the flag — must not
+    // reach ALLOW just because the raw literal text is `'-O...'` instead of
+    // `-O...` (issue #328 follow-up, PR #338 Greptile review).
+    let out = run(&bash("git grep '-O/bin/sh' foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git grep '-O/bin/sh' (quoted) must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_lowercase_o_still_blessed() {
+    // `-o` ("print only matching text") is a distinct, safe flag that must
+    // not be caught by the case-sensitive `-O` exclude.
+    let out = run(&bash("git grep -o foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep -o (lowercase) must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_bundled_dash_n_o_not_blessed() {
+    // `-O` bundled after another short flag (e.g. `-nO'cmd'`) is never
+    // preceded by whitespace on its own, so a naive exclude regex misses it
+    // (second-opinion review, PR #338).
+    let out = run(&bash("git grep -nO'touch /tmp/x' foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git grep -nO'cmd' (bundled) must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_dash_o_attached_pager_arg_not_blessed() {
+    let out = run(&bash("git grep -On foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git grep -On (attached pager arg) must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_bundled_lowercase_still_blessed() {
+    let out = run(&bash("git grep -no foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep -no (lowercase bundle) must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_unrelated_bundle_still_blessed() {
+    let out = run(&bash("git grep -niE foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep -niE must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_only_matched_longform_still_blessed() {
+    let out = run(&bash("git grep --only-matched foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep --only-matched must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_quoted_literal_dash_o_text_still_blessed() {
+    // Searching for the literal text `-O` (including quote characters) is a
+    // genuinely safe search and must not be over-dequoted into a bare `-O`
+    // flag that then loses its blessing (Greptile review, PR #338).
+    let out = run(&bash(r#"git grep '"-O"' foo"#), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep '\"-O\"' (literal quoted search text) must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_plain_passes() {
+    let out = run(&bash("git grep foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "plain git grep must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_log_output_flag_not_blessed() {
+    let out = run(&bash("git log --output=/tmp/pwned.txt"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git log --output=<file> must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_log_quoted_output_flag_not_blessed() {
+    // `--out''put=` is `--output=` once the shell joins the adjacent
+    // empty-quoted segments — must not reach ALLOW just because the raw
+    // literal text never contains the substring `--output` (issue #328
+    // follow-up, PR #338 Greptile review).
+    let out = run(&bash("git log --out''put=/tmp/pwned.txt"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git log --out''put=<file> (split-quoted) must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_show_output_flag_not_blessed() {
+    let out = run(&bash("git show HEAD --output=/tmp/pwned.txt"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git show --output=<file> must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_diff_output_flag_not_blessed() {
+    let out = run(&bash("git diff --output=/tmp/pwned.txt"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git diff --output=<file> must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_log_plain_passes() {
+    let out = run(&bash("git log"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "plain git log must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_show_plain_passes() {
+    let out = run(&bash("git show HEAD"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "plain git show must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_diff_plain_passes() {
+    let out = run(&bash("git diff"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "plain git diff must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_log_output_indicator_flag_unaffected() {
+    // --output-indicator-* is a distinct, safe flag family that must not be
+    // caught by the --output=<file> exclude regex.
+    let out = run(&bash("git log --output-indicator-new=X"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git log --output-indicator-new must pass silently: {out}"
+    );
+}
+
 // ── crontab false positive regression (issue #231) ───────────────────────────
 
 #[test]
