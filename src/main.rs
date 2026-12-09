@@ -8075,14 +8075,40 @@ fn detect_clawband_skip_direct_write(segments: &[&str]) -> bool {
     })
 }
 
+/// Matches a bare `skip` operand (optionally `./`-prefixed or prefixed by a
+/// tracked shell variable reference, e.g. `$d/skip`/`${d}/skip`) once any
+/// surrounding quotes and a `key=value` prefix (dd's `of=`/`if=`) have
+/// already been stripped by the caller.
+fn cd_bypass_bare_skip_re() -> &'static Regex {
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)^(?:\./|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/)?skip$"#).unwrap())
+}
+
+/// Second-opinion review on PR #335 (comment 7291984992) found that this
+/// function's own verb list had drifted out of sync with
+/// [`skip_write_verb_re`]'s — it only recognized `tee`/`chmod`/`touch`/`cp`,
+/// so `cd ~/.clawband && {mv,install,dd,ln,truncate,rsync} ... skip` all
+/// sailed through with zero prompt and zero log line, even though the
+/// direct full-path form of the same six verbs (`<verb> ~/.clawband/skip`)
+/// was already caught by [`detect_clawband_skip_direct_write`]. Fixed by
+/// having the verb-anchor check here call [`skip_write_verb_re`] directly —
+/// the same shared list `detect_clawband_skip_direct_write` uses — instead
+/// of maintaining a second, independently hand-written verb regex that can
+/// drift again the next time a verb is added to either list.
+///
+/// `>`/`>>` redirects and `tee` are handled separately below rather than via
+/// the shared verb list: unlike the other verbs, they aren't anchored at
+/// command position (a pipeline stage like `echo x | tee skip` has `tee`
+/// appear mid-segment, and a redirect isn't a command word at all).
 fn detect_clawband_skip_cd_bypass(segments: &[&str]) -> bool {
     let cd_re = Regex::new(r#"(?i)^\s*cd\s+(\S+)\s*$"#).unwrap();
     let assign_re = Regex::new(r#"(?i)^\s*[A-Za-z_][A-Za-z0-9_]*=(\S+)\s*$"#).unwrap();
-    // Matches a redirect/tee/chmod/touch/cp operation whose operand is a bare
-    // `skip`, optionally prefixed with `./` or a shell variable reference
+    // Matches a redirect/tee operation whose operand is a bare `skip`,
+    // optionally prefixed with `./` or a shell variable reference
     // (`$d/skip`, `${d}/skip`) and/or wrapped in quotes.
-    let write_re = Regex::new(
-        r#"(?i)(?:>{1,2}\s*|tee\b[^|;&\n]*|chmod\s+\S+\s+|touch\b[^|;&\n]*?\s+|cp\s+\S+\s+)["']?(?:\./|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/)?skip["']?\b"#,
+    let redirect_tee_re = Regex::new(
+        r#"(?i)(?:>{1,2}\s*|tee\b[^|;&\n]*)["']?(?:\./|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/)?skip["']?\b"#,
     )
     .unwrap();
 
@@ -8111,7 +8137,24 @@ fn detect_clawband_skip_cd_bypass(segments: &[&str]) -> bool {
             // at all (`$d/skip`) — a legitimate path never contains a
             // literal `"`/`'`, so this is safe.
             let seg_no_quotes: String = seg.replace(['"', '\''], "");
-            if write_re.is_match(&seg_no_quotes) {
+            if redirect_tee_re.is_match(&seg_no_quotes) {
+                return true;
+            }
+            let verb_check = strip_static_quoted_args(seg);
+            if skip_write_verb_re().is_match(&verb_check)
+                // Tokenize the already quote-stripped `seg_no_quotes`, not
+                // raw `seg` — a *partially* quoted operand like `"$d"/skip`
+                // only has its leading quote at a token boundary, so a
+                // per-token trim would leave a stray `"` stranded mid-token
+                // and miss the match (regression caught by
+                // protected_ask_catches_quoted_variable_component_skip_write).
+                && seg_no_quotes.split_whitespace().any(|tok| {
+                    // dd's `of=`/`if=` key=value form — take the part after
+                    // the last `=`.
+                    let tok = tok.rsplit('=').next().unwrap_or(tok);
+                    cd_bypass_bare_skip_re().is_match(tok)
+                })
+            {
                 return true;
             }
         }
@@ -17750,6 +17793,70 @@ mod tests {
             protected_decision(cmd),
             Some("protected-ask".to_string()),
             "cd into ~/.clawband followed by `cp ... ./skip` must be caught: {cmd}"
+        );
+    }
+
+    // ─── Skip-flag cd-bypass, round 4 (second-opinion review on PR #335,
+    // comment 7291984992: cd-bypass write_re never extended to the 6 verbs
+    // added to detect_clawband_skip_direct_write's skip_write_verb_re) ──────
+
+    #[test]
+    fn protected_ask_catches_cd_then_mv_onto_skip() {
+        let cmd = "cd ~/.clawband && mv /tmp/x skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `mv ... skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_install_onto_skip() {
+        let cmd = "cd ~/.clawband && install -m 600 /tmp/x skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `install ... skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_dd_onto_skip() {
+        let cmd = "cd ~/.clawband && dd if=/tmp/x of=skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `dd ... of=skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_ln_onto_skip() {
+        let cmd = "cd ~/.clawband && ln -s /dev/null skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `ln -s ... skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_truncate_onto_skip() {
+        let cmd = "cd ~/.clawband && truncate -s 1 skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `truncate ... skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_rsync_onto_skip() {
+        let cmd = "cd ~/.clawband && rsync /tmp/x skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `rsync ... skip` must be caught: {cmd}"
         );
     }
 

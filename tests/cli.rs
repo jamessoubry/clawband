@@ -5749,6 +5749,31 @@ fn e2e_protected_ask_rsync_log_file_write_prompts_in_yolo() {
 }
 
 #[test]
+fn e2e_protected_ask_cd_bypass_extended_verbs_prompt_in_yolo() {
+    // Second-opinion review on PR #335, comment 7291984992: the cd-then-
+    // relative-path bypass detector (detect_clawband_skip_cd_bypass) had its
+    // own hand-written verb list that was never extended alongside
+    // skip_write_verb_re, so these 6 verbs sailed through silently when
+    // reached via `cd ~/.clawband && <verb> skip` even though the direct
+    // full-path form was already caught.
+    for cmd in [
+        "cd ~/.clawband && mv /tmp/x skip",
+        "cd ~/.clawband && install -m 600 /tmp/x skip",
+        "cd ~/.clawband && dd if=/tmp/x of=skip",
+        "cd ~/.clawband && ln -s /dev/null skip",
+        "cd ~/.clawband && truncate -s 1 skip",
+        "cd ~/.clawband && rsync /tmp/x skip",
+    ] {
+        let out_yolo = run(&bash_yolo(cmd), &[]);
+        assert_eq!(
+            decision(&out_yolo),
+            Some("ask"),
+            "cd-into-~/.clawband then bare-filename write must still ask in YOLO mode: {cmd} -> {out_yolo}"
+        );
+    }
+}
+
+#[test]
 fn e2e_regular_ask_suppressed_in_yolo() {
     // Sanity-check: a command that triggers regular ask (not protected-ask)
     // MUST be suppressed (no output) in YOLO mode.
