@@ -821,9 +821,15 @@ impl Pattern {
     }
 }
 
-/// Strips literal `'` and `"` quote characters from `s`, leaving their
-/// contents in place — the same transformation the shell performs on quoted
-/// text before a command ever sees its arguments.
+/// Removes quote *syntax* from `s` — the `'`/`"` delimiters a shell would
+/// strip before a command ever sees its arguments — while leaving quote
+/// characters that are part of the literal matched text untouched.
+///
+/// This is real shell-word dequoting, not a blanket character strip: inside
+/// single quotes every character (including a literal `"`) is copied as-is
+/// and only the delimiting `'`s are dropped; inside double quotes a literal
+/// `'` is likewise copied as-is and only the delimiting `"`s (and `\"`
+/// escapes) are consumed.
 ///
 /// `Pattern::matches` uses this (builtin-only, see `exclude`'s doc comment)
 /// so an `exclude` regex is checked against the command the way it will
@@ -831,9 +837,44 @@ impl Pattern {
 /// `git log --out''put=/tmp/pwned.txt` both carry their dangerous flag past
 /// an exclude regex matched against the raw text, since the shell strips
 /// the quotes before git ever sees the flag but the raw-text regex never
-/// does (found via second-opinion review on PR #338, issue #328).
+/// does (found via second-opinion review on PR #338, issue #328). A genuinely
+/// quoted search string like `git grep '"-O"'` must NOT be mangled into
+/// `git grep "-O"` by this — the inner `"` characters are literal content of
+/// the single-quoted argument, not quote syntax (PR #338 Greptile review).
 fn shell_dequote_literal(s: &str) -> String {
-    s.chars().filter(|&c| c != '\'' && c != '"').collect()
+    enum State {
+        Unquoted,
+        Single,
+        Double,
+    }
+
+    let mut result = String::new();
+    let mut chars = s.chars().peekable();
+    let mut state = State::Unquoted;
+    while let Some(c) = chars.next() {
+        match state {
+            State::Unquoted => match c {
+                '\'' => state = State::Single,
+                '"' => state = State::Double,
+                _ => result.push(c),
+            },
+            State::Single => {
+                if c == '\'' {
+                    state = State::Unquoted;
+                } else {
+                    result.push(c);
+                }
+            }
+            State::Double => match c {
+                '"' => state = State::Unquoted,
+                '\\' if matches!(chars.peek(), Some('"') | Some('\\')) => {
+                    result.push(chars.next().unwrap());
+                }
+                _ => result.push(c),
+            },
+        }
+    }
+    result
 }
 
 /// A safe-alternative hint for a built-in pattern label, to guide Claude toward
@@ -1783,10 +1824,20 @@ fn builtin_allow() -> Vec<Pattern> {
     // for just that token, same precedent as `git branch -D` elsewhere in
     // this file — otherwise it also catches lowercase `-o` (git grep's
     // "print only matching text" flag), which is unrelated and safe.
+    // `-O` can also be bundled after other short flags in the same
+    // getopt-style token (e.g. `-nO'touch /tmp/x'`), so the exclude must
+    // match `-O` anywhere inside a single-dash short-option cluster, not
+    // just when it's the cluster's first character — a bare `\s-O` check
+    // misses the bundled form (second-opinion review, PR #338).
+    // No lookaround here — the `regex` crate doesn't support it (same
+    // constraint as `git branch -D` elsewhere in this file). `[^-\s]*`
+    // instead of a negative lookahead achieves the same effect: it stops
+    // the cluster at the next dash or space, so this can't accidentally
+    // span into a `--long-option` starting at the next token.
     patterns.push(Pattern::builtin_excluding(
         "git grep",
         r"^git\s+grep\b",
-        r"(?:^|\s)(?-i:-O)|--open-files-in-pager",
+        r"(?:^|\s)-[^-\s]*(?-i:O)|--open-files-in-pager",
     ));
     patterns
 }
@@ -17094,6 +17145,104 @@ mod tests {
         assert!(
             al.iter().any(|p| p.matches("git grep -o foo")),
             "git grep -o (lowercase) must stay blessed"
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_bundled_dash_n_o_not_blessed() {
+        // `-O` bundled after another short flag in the same getopt-style
+        // token (e.g. `-nO'touch /tmp/x'`) is never preceded by whitespace,
+        // so a bare `\s-O` exclude never fires — this is the core bundling
+        // bypass finding (second-opinion review, PR #338).
+        let al = builtin_allow();
+        let not_allowed = !al
+            .iter()
+            .any(|p| p.matches("git grep -nO'touch /tmp/x' foo"));
+        assert!(
+            not_allowed,
+            "git grep -nO'cmd' (bundled) must not be blessed"
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_dash_o_attached_pager_arg_not_blessed() {
+        // `-On` attaches the pager argument directly to `-O` with no
+        // separator — must still be excluded.
+        let al = builtin_allow();
+        let not_allowed = !al.iter().any(|p| p.matches("git grep -On foo"));
+        assert!(
+            not_allowed,
+            "git grep -On (attached arg) must not be blessed"
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_bundled_lowercase_o_still_blessed() {
+        // `-no` is a bundle of safe lowercase flags only — must stay blessed.
+        let al = builtin_allow();
+        assert!(
+            al.iter().any(|p| p.matches("git grep -no foo")),
+            "git grep -no (lowercase bundle) must stay blessed"
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_unrelated_bundle_still_blessed() {
+        // `-niE` bundles unrelated safe flags and must not be caught by the
+        // `-O` exclude just because it's a short-option cluster.
+        let al = builtin_allow();
+        assert!(
+            al.iter().any(|p| p.matches("git grep -niE foo")),
+            "git grep -niE must stay blessed"
+        );
+    }
+
+    #[test]
+    fn shell_dequote_literal_unwraps_real_quotes() {
+        assert_eq!(
+            shell_dequote_literal("git grep '-O/bin/sh' foo"),
+            "git grep -O/bin/sh foo"
+        );
+        assert_eq!(
+            shell_dequote_literal("git log --out''put=/tmp/pwned.txt"),
+            "git log --output=/tmp/pwned.txt"
+        );
+    }
+
+    #[test]
+    fn shell_dequote_literal_preserves_quote_chars_as_literal_content() {
+        // `'"-O"'` is a single-quoted argument whose literal content is the
+        // text `"-O"` including the double-quote characters — those are not
+        // quote syntax to be stripped, since the shell never re-interprets
+        // quoting inside a single-quoted string (Greptile review, PR #338).
+        assert_eq!(
+            shell_dequote_literal(r#"git grep '"-O"' foo"#),
+            r#"git grep "-O" foo"#
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_quoted_literal_dash_o_text_still_blessed() {
+        // Searching for the literal text `-O` (including quote characters)
+        // is a genuinely safe search and must not be over-dequoted into a
+        // bare `-O` flag that then loses its blessing (Greptile review,
+        // PR #338: overbroad dequoting of `shell_dequote_literal`).
+        let al = builtin_allow();
+        assert!(
+            al.iter().any(|p| p.matches(r#"git grep '"-O"' foo"#)),
+            r#"git grep '"-O"' (literal quoted search text) must stay blessed"#
+        );
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_only_matched_longform_still_blessed() {
+        // `--only-matched` is a long option containing the letter `o` /
+        // `O`-adjacent text but must not be caught by the short-cluster
+        // exclude, which only matches single-dash clusters.
+        let al = builtin_allow();
+        assert!(
+            al.iter().any(|p| p.matches("git grep --only-matched foo")),
+            "git grep --only-matched must stay blessed"
         );
     }
 

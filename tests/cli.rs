@@ -5355,6 +5355,72 @@ fn e2e_builtin_allow_git_grep_lowercase_o_still_blessed() {
 }
 
 #[test]
+fn e2e_builtin_allow_git_grep_bundled_dash_n_o_not_blessed() {
+    // `-O` bundled after another short flag (e.g. `-nO'cmd'`) is never
+    // preceded by whitespace on its own, so a naive exclude regex misses it
+    // (second-opinion review, PR #338).
+    let out = run(&bash("git grep -nO'touch /tmp/x' foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git grep -nO'cmd' (bundled) must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_dash_o_attached_pager_arg_not_blessed() {
+    let out = run(&bash("git grep -On foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "git grep -On (attached pager arg) must not be silently allowed: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_bundled_lowercase_still_blessed() {
+    let out = run(&bash("git grep -no foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep -no (lowercase bundle) must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_unrelated_bundle_still_blessed() {
+    let out = run(&bash("git grep -niE foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep -niE must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_only_matched_longform_still_blessed() {
+    let out = run(&bash("git grep --only-matched foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep --only-matched must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_quoted_literal_dash_o_text_still_blessed() {
+    // Searching for the literal text `-O` (including quote characters) is a
+    // genuinely safe search and must not be over-dequoted into a bare `-O`
+    // flag that then loses its blessing (Greptile review, PR #338).
+    let out = run(&bash(r#"git grep '"-O"' foo"#), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep '\"-O\"' (literal quoted search text) must pass silently: {out}"
+    );
+}
+
+#[test]
 fn e2e_builtin_allow_git_grep_plain_passes() {
     let out = run(&bash("git grep foo"), &[]);
     assert_eq!(
