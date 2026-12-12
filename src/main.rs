@@ -2946,7 +2946,19 @@ fn split_pipe_stages(segment: &str) -> Vec<&str> {
         match bytes[i] {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
-            b'\\' if i + 1 < bytes.len() => i += 1,
+            // Inside single quotes, nothing is escaped -- a backslash is a
+            // literal character, same as any other (real shell semantics).
+            // Skipping the next byte here regardless of quote state let a
+            // backslash immediately before the closing `'` be consumed as
+            // an "escape" of that quote, so the parser kept treating
+            // following text as still inside the string -- e.g.
+            // `touch 'a\' '|' skip` (three separate single-quoted/plain
+            // words, no real pipe at all) got its quote state desynced and
+            // a later quoted `|` was then read as an unquoted pipe
+            // separator, splitting `touch` and `skip` into different
+            // stages so neither matched the verb+operand check (Greptile
+            // review, PR #335, comment 4897844731).
+            b'\\' if !in_single && i + 1 < bytes.len() => i += 1,
             b'|' if !in_single && !in_double => {
                 stages.push(&segment[start..i]);
                 start = i + 1;
@@ -17891,6 +17903,32 @@ mod tests {
             protected_decision(cmd),
             Some("protected-ask".to_string()),
             "a write reached via a pipe stage after cd into ~/.clawband must still be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_quoted_pipe_with_backslash_before_closing_quote() {
+        // Greptile review, PR #335, comment 4897844731: split_pipe_stages()
+        // treated a backslash as escaping the *next* byte unconditionally,
+        // even inside single quotes, where real shells never treat
+        // backslash as special -- it's a literal character. In
+        // `touch 'a\' '|' skip`, the backslash sits right before the quote
+        // that actually closes `'a\'`; the old code consumed that quote as
+        // an "escaped" character instead of recognizing it as the closer,
+        // leaving the parser's quote-state out of sync for the rest of the
+        // string. The later quoted `'|'` then got read as an unquoted pipe
+        // separator, splitting `touch` into one stage and `skip` into
+        // another, so neither stage's verb+operand check matched -- even
+        // though this is really just `touch` with three plain arguments
+        // (`a\`, `|`, `skip`), no actual pipe at all, and the pre-pipe-stage
+        // whole-segment check caught it correctly before this detector was
+        // refactored to check stages individually.
+        let cmd = r#"cd ~/.clawband && touch 'a\' '|' skip"#;
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a backslash immediately before a closing single-quote must not desync pipe-stage \
+             splitting and hide a write: {cmd}"
         );
     }
 
