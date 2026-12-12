@@ -8140,22 +8140,37 @@ fn detect_clawband_skip_cd_bypass(segments: &[&str]) -> bool {
             if redirect_tee_re.is_match(&seg_no_quotes) {
                 return true;
             }
-            let verb_check = strip_static_quoted_args(seg);
-            if skip_write_verb_re().is_match(&verb_check)
-                // Tokenize the already quote-stripped `seg_no_quotes`, not
-                // raw `seg` — a *partially* quoted operand like `"$d"/skip`
-                // only has its leading quote at a token boundary, so a
-                // per-token trim would leave a stray `"` stranded mid-token
-                // and miss the match (regression caught by
-                // protected_ask_catches_quoted_variable_component_skip_write).
-                && seg_no_quotes.split_whitespace().any(|tok| {
-                    // dd's `of=`/`if=` key=value form — take the part after
-                    // the last `=`.
-                    let tok = tok.rsplit('=').next().unwrap_or(tok);
-                    cd_bypass_bare_skip_re().is_match(tok)
-                })
-            {
-                return true;
+            // Check each pipe stage individually, not the segment as a
+            // whole: skip_write_verb_re() is anchored at the start of the
+            // text it's given, so `printf x | touch skip` as one segment
+            // only ever matches its leading `printf`, never the `touch`
+            // that actually performs the write later in the same pipe.
+            // detect_clawband_skip_direct_write() already splits on pipe
+            // stages for this exact reason; this detector needs the same
+            // treatment (Greptile review, PR #335, comment 4857325123 —
+            // `cd ~/.clawband && printf x | touch skip` sailed through with
+            // zero prompt after the verb-anchor check was refactored to
+            // reuse skip_write_verb_re() in commit 4eb99bc).
+            for stage in split_pipe_stages(seg) {
+                let stage_no_quotes: String = stage.replace(['"', '\''], "");
+                let verb_check = strip_static_quoted_args(stage);
+                if skip_write_verb_re().is_match(&verb_check)
+                    // Tokenize the already quote-stripped `stage_no_quotes`,
+                    // not raw `stage` — a *partially* quoted operand like
+                    // `"$d"/skip` only has its leading quote at a token
+                    // boundary, so a per-token trim would leave a stray `"`
+                    // stranded mid-token and miss the match (regression
+                    // caught by
+                    // protected_ask_catches_quoted_variable_component_skip_write).
+                    && stage_no_quotes.split_whitespace().any(|tok| {
+                        // dd's `of=`/`if=` key=value form — take the part
+                        // after the last `=`.
+                        let tok = tok.rsplit('=').next().unwrap_or(tok);
+                        cd_bypass_bare_skip_re().is_match(tok)
+                    })
+                {
+                    return true;
+                }
             }
         }
     }
@@ -17857,6 +17872,25 @@ mod tests {
             protected_decision(cmd),
             Some("protected-ask".to_string()),
             "cd into ~/.clawband followed by `rsync ... skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_piped_write_onto_skip() {
+        // Greptile review, PR #335, comment 4857325123: commit 4eb99bc
+        // refactored this detector's verb-anchor check to reuse
+        // skip_write_verb_re(), which is anchored at the start of whatever
+        // text it's given. Checking the whole segment (not each pipe stage)
+        // meant a single-pipe command like `printf x | touch skip` only
+        // ever matched its leading `printf`, never the `touch` that
+        // actually performs the write later in the same pipe — so this
+        // sailed through with zero prompt despite being the same write the
+        // unpiped `cd ~/.clawband && touch skip` case already catches.
+        let cmd = "cd ~/.clawband && printf x | touch skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a write reached via a pipe stage after cd into ~/.clawband must still be caught: {cmd}"
         );
     }
 
