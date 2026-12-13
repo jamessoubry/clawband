@@ -828,8 +828,11 @@ impl Pattern {
 /// This is real shell-word dequoting, not a blanket character strip: inside
 /// single quotes every character (including a literal `"`) is copied as-is
 /// and only the delimiting `'`s are dropped; inside double quotes a literal
-/// `'` is likewise copied as-is and only the delimiting `"`s (and `\"`
-/// escapes) are consumed.
+/// `'` is likewise copied as-is and only the delimiting `"`s (and the
+/// `\"`, `\\`, `\$` and `` \` `` escapes) are consumed; outside quotes a
+/// backslash is dropped and the character after it kept, so `--out\put`
+/// reads as `--output` exactly as git will see it (Greptile review, PR #338,
+/// "Quoted flags still bypass checks").
 ///
 /// `Pattern::matches` uses this (builtin-only, see `exclude`'s doc comment)
 /// so an `exclude` regex is checked against the command the way it will
@@ -856,6 +859,17 @@ fn shell_dequote_literal(s: &str) -> String {
             State::Unquoted => match c {
                 '\'' => state = State::Single,
                 '"' => state = State::Double,
+                // An unquoted backslash is dropped and the next character
+                // kept literally, so `--out\put=/tmp/x` reaches git as
+                // `--output=/tmp/x` (backslash-newline is a line
+                // continuation and vanishes entirely).
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        if next != '\n' {
+                            result.push(next);
+                        }
+                    }
+                }
                 _ => result.push(c),
             },
             State::Single => {
@@ -867,7 +881,7 @@ fn shell_dequote_literal(s: &str) -> String {
             }
             State::Double => match c {
                 '"' => state = State::Unquoted,
-                '\\' if matches!(chars.peek(), Some('"') | Some('\\')) => {
+                '\\' if matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) => {
                     result.push(chars.next().unwrap());
                 }
                 _ => result.push(c),
@@ -1843,10 +1857,19 @@ fn builtin_allow() -> Vec<Pattern> {
     // excluded from the prefix class, so `O` is only reached via flags that
     // don't consume the rest of the token. The whole alternative is
     // case-sensitive: `e`/`f`/`m` are lowercase, `A`/`B`/`C`/`O` uppercase.
+    // The long form is matched as the prefix `--op`, not the full
+    // `--open-files-in-pager`: git accepts any unambiguous abbreviation of a
+    // long option, and `--op=<cmd>`, `--open-f=<cmd>` and
+    // `--open-files-in-page=<cmd>` all run `<cmd>` as the pager (verified
+    // against git 2.39.2; `--o` is ambiguous with `--or` and errors). No
+    // other `git grep` long option starts with `--op`, so nothing safe is
+    // caught (Greptile review, PR #338, comment 4903442650). This does not
+    // apply to the `--output` exclude below: `git log`/`show`/`diff` reject
+    // abbreviated `--output` (also verified).
     patterns.push(Pattern::builtin_excluding(
         "git grep",
         r"^git\s+grep\b",
-        r"(?-i:(?:^|\s)-[^-\sefABCmO]*O)|--open-files-in-pager",
+        r"(?-i:(?:^|\s)-[^-\sefABCmO]*O)|(?:^|\s)--op",
     ));
     patterns
 }
@@ -17495,6 +17518,82 @@ mod tests {
                 "pager flag reached via non-value flags must not be blessed: {cmd}"
             );
         }
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_abbreviated_pager_option_not_blessed() {
+        // Greptile review, PR #338, comment 4903442650: git accepts any
+        // unambiguous abbreviation of a long option, so these all run the
+        // pager command. `--op` is the shortest accepted form (`--o` is
+        // ambiguous with `--or`).
+        let al = builtin_allow();
+        for cmd in [
+            "git grep --open-files-in-pager=/bin/sh foo",
+            "git grep --open-files-in-page=/bin/sh foo",
+            "git grep --open-files-in-pag=/bin/sh foo",
+            "git grep --open-files=/bin/sh foo",
+            "git grep --open-f=/bin/sh foo",
+            "git grep --open=/bin/sh foo",
+            "git grep --ope=/bin/sh foo",
+            "git grep --op=/bin/sh foo",
+            "git grep -n --op=/bin/sh foo",
+        ] {
+            assert!(
+                !al.iter().any(|p| p.matches(cmd)),
+                "abbreviated pager option must not be blessed: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_long_options_not_starting_op_still_blessed() {
+        let al = builtin_allow();
+        for cmd in [
+            "git grep --only-matching foo",
+            "git grep --line-number foo",
+            "git grep --ignore-case foo",
+            "git grep --count foo",
+        ] {
+            assert!(
+                al.iter().any(|p| p.matches(cmd)),
+                "unrelated long option must stay blessed: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_allow_backslash_escaped_flags_not_blessed() {
+        // The shell drops an unquoted backslash, so `--out\put=/tmp/x` is
+        // `--output=/tmp/x` by the time git sees it (git really writes the
+        // file — verified). Dequoting must strip it before the exclude runs.
+        let al = builtin_allow();
+        for cmd in [
+            r"git log --out\put=/tmp/x",
+            r"git show --o\utput=/tmp/x",
+            r"git diff --output\=/tmp/x",
+            r"git grep --op\en-files-in-pager=/bin/sh foo",
+            r"git grep -\O/bin/sh foo",
+        ] {
+            assert!(
+                !al.iter().any(|p| p.matches(cmd)),
+                "backslash-escaped dangerous flag must not be blessed: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_dequote_literal_drops_unquoted_backslash() {
+        assert_eq!(
+            shell_dequote_literal(r"--out\put=/tmp/x"),
+            "--output=/tmp/x"
+        );
+        assert_eq!(shell_dequote_literal(r"a\\b"), r"a\b");
+        // Inside single quotes a backslash is literal.
+        assert_eq!(shell_dequote_literal(r"'a\b'"), r"a\b");
+        // Inside double quotes it only escapes `"` `\` `$` and a backtick.
+        assert_eq!(shell_dequote_literal(r#""a\"b""#), r#"a"b"#);
+        assert_eq!(shell_dequote_literal(r#""a\$b""#), "a$b");
+        assert_eq!(shell_dequote_literal(r#""a\nb""#), r"a\nb");
     }
 
     #[test]

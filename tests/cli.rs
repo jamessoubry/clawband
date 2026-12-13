@@ -5420,6 +5420,41 @@ fn e2e_builtin_allow_git_grep_pager_flag_after_non_value_flags_not_blessed() {
 }
 
 #[test]
+fn e2e_builtin_allow_git_grep_abbreviated_pager_option_not_blessed() {
+    // Greptile review, PR #338, comment 4903442650: git accepts any
+    // unambiguous abbreviation, and `--op=<cmd>` runs <cmd> as the pager.
+    for cmd in [
+        "git grep --open-files-in-page=/bin/sh foo",
+        "git grep --open-f=/bin/sh foo",
+        "git grep --op=/bin/sh foo",
+    ] {
+        let out = run(&bash(cmd), &[]);
+        assert_ne!(
+            decision(&out),
+            Some("allow"),
+            "abbreviated pager option must not be blessed: {cmd}: {out}"
+        );
+    }
+}
+
+#[test]
+fn e2e_builtin_allow_backslash_escaped_output_flag_not_blessed() {
+    // `--out\put=/tmp/x` is `--output=/tmp/x` once the shell drops the
+    // backslash, and git writes the file.
+    for cmd in [
+        r"git log --out\put=/tmp/x",
+        r"git grep --op\en-files-in-pager=/bin/sh foo",
+    ] {
+        let out = run(&bash(cmd), &[]);
+        assert_ne!(
+            decision(&out),
+            Some("allow"),
+            "backslash-escaped dangerous flag must not be blessed: {cmd}: {out}"
+        );
+    }
+}
+
+#[test]
 fn e2e_builtin_allow_git_grep_only_matched_longform_still_blessed() {
     let out = run(&bash("git grep --only-matched foo"), &[]);
     assert_eq!(
