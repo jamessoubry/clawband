@@ -826,6 +826,40 @@ impl Pattern {
     }
 }
 
+/// Removes shell line continuations (a backslash immediately followed by a
+/// newline) the way bash does before tokenising, so text split across lines
+/// is seen joined: `{p.\<newline>.p}` is the sequence expression `{p..p}`
+/// (Greptile review, PR #338, comment 4903793436). Inside single quotes the
+/// pair is literal and kept; an escaped backslash (`\\`) is copied as a pair
+/// so it cannot pair with a following newline.
+fn strip_line_continuations(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let (mut single, mut double) = (false, false);
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !double => {
+                single = !single;
+                out.push(c);
+            }
+            '"' if !single => {
+                double = !double;
+                out.push(c);
+            }
+            '\\' if !single => match chars.next() {
+                Some('\n') => {}
+                Some(n) => {
+                    out.push(c);
+                    out.push(n);
+                }
+                None => out.push(c),
+            },
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// True when `s` contains something the shell would expand at runtime into
 /// text the written command does not show: a `$` or backtick outside single
 /// quotes, or an unquoted brace expression. Backslash-escaped characters are
@@ -851,7 +885,8 @@ impl Pattern {
 /// PR #338: `git grep $'\x2dO<cmd>' foo` and `git grep {-O<cmd>,} foo` both
 /// ran the pager and were auto-allowed).
 fn has_unquoted_expansion(s: &str) -> bool {
-    let mut chars = s.chars().peekable();
+    let joined = strip_line_continuations(s);
+    let mut chars = joined.chars().peekable();
     let (mut single, mut double) = (false, false);
     // Brace-expression tracking: an unquoted `{` seen, then an unquoted `,`
     // or `..` after it; a later unquoted `}` completes the expression.
@@ -17677,6 +17712,10 @@ mod tests {
             // `-O/bin/sh`.
             "git grep -{O..O}/bin/sh foo",
             "git grep -{a..c}x foo",
+            // A line continuation between the dots still joins to `{p..p}`
+            // (Greptile review, PR #338, comment 4903793436).
+            "git log --out{p.\\\n.p}ut=/tmp/x",
+            "git log --out{p,\\\np}ut=/tmp/x",
             // `$` followed by something that can start an expansion.
             "git grep $1 foo",
             "git grep $$ foo",
@@ -17714,9 +17753,24 @@ mod tests {
             "git grep -E x{",
             "git grep -E 'x{1,2}'",
             "git grep -E foo.bar{2}",
+            // Inside single quotes a backslash-newline is literal, and the
+            // braces are quoted anyway.
+            "git grep 'a{1.\\\n.2}' x",
         ] {
             assert!(!has_unquoted_expansion(s), "should not flag: {s}");
         }
+    }
+
+    #[test]
+    fn strip_line_continuations_joins_split_text() {
+        assert_eq!(strip_line_continuations("a\\\nb"), "ab");
+        assert_eq!(strip_line_continuations("{p.\\\n.p}"), "{p..p}");
+        // Escaped backslash is a pair, so the newline stays.
+        assert_eq!(strip_line_continuations("a\\\\\nb"), "a\\\\\nb");
+        // Literal inside single quotes.
+        assert_eq!(strip_line_continuations("'a\\\nb'"), "'a\\\nb'");
+        // A `'` inside double quotes does not open a single-quoted span.
+        assert_eq!(strip_line_continuations("\"it's\" a\\\nb"), "\"it's\" ab");
     }
 
     #[test]
@@ -17739,6 +17793,7 @@ mod tests {
             "git grep --op{en,}=/bin/sh foo",
             "git log {--output=/tmp/x,}",
             "git grep -{O..O}/bin/sh foo",
+            "git log --out{p.\\\n.p}ut=/tmp/x",
         ] {
             assert!(
                 !al.iter().any(|p| p.matches(cmd)),

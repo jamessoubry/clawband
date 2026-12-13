@@ -5506,6 +5506,9 @@ fn e2e_builtin_allow_brace_expanded_flag_not_blessed() {
         "git grep --op{en,}=/bin/sh foo",
         // A sequence expression builds the flag too: `-{O..O}` is `-O`.
         "git grep -{O..O}/bin/sh foo",
+        // A line continuation between the dots: bash joins it to `{p..p}`
+        // (Greptile review, PR #338, comment 4903793436).
+        "git log --out{p.\\\n.p}ut=/tmp/x",
     ] {
         let out = run(&bash(cmd), &[]);
         assert_ne!(
