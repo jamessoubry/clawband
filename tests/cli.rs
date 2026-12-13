@@ -5484,6 +5484,37 @@ fn e2e_builtin_allow_single_quoted_dollar_still_blessed() {
 }
 
 #[test]
+fn e2e_builtin_allow_end_of_line_dollar_still_blessed() {
+    // Greptile review, PR #338, comment 4903601694: a trailing `$` is an
+    // end-of-line anchor, not an expansion.
+    for cmd in ["git grep foo$", "git grep \"foo$\"", "git grep foo$ bar"] {
+        let out = run(&bash(cmd), &[]);
+        assert_eq!(
+            decision(&out),
+            Some("allow"),
+            "end-of-line `$` must pass silently: {cmd}: {out}"
+        );
+    }
+}
+
+#[test]
+fn e2e_builtin_allow_brace_expanded_flag_not_blessed() {
+    // `{-O/bin/sh,}` expands to exactly `-O/bin/sh` in bash, so git runs the
+    // pager (second-opinion review on PR #338).
+    for cmd in [
+        "git grep {-O/bin/sh,} foo",
+        "git grep --op{en,}=/bin/sh foo",
+    ] {
+        let out = run(&bash(cmd), &[]);
+        assert_ne!(
+            decision(&out),
+            Some("allow"),
+            "brace-expanded flag must not be blessed: {cmd}: {out}"
+        );
+    }
+}
+
+#[test]
 fn e2e_builtin_allow_git_grep_only_matched_longform_still_blessed() {
     let out = run(&bash("git grep --only-matched foo"), &[]);
     assert_eq!(

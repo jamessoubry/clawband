@@ -826,16 +826,25 @@ impl Pattern {
     }
 }
 
-/// True when `s` contains a `$` or backtick that the shell would expand —
-/// i.e. one that is not inside single quotes and not backslash-escaped.
-/// Covers `$var`, `${var}`, `$(...)`, backticks and ANSI-C `$'...'`.
+/// True when `s` contains something the shell would expand at runtime into
+/// text the written command does not show: a `$` or backtick outside single
+/// quotes, or a `{` outside all quotes (brace expansion). Backslash-escaped
+/// characters are skipped. Covers `$var`, `${var}`, `$(...)`, backticks,
+/// ANSI-C `$'...'` and `{a,b}`.
+///
+/// A `$` that cannot begin an expansion is literal and not flagged: one at
+/// the very end of the text, one followed by whitespace, or one directly
+/// before the closing `"` of a double-quoted string. That keeps the common
+/// end-of-line regex `git grep foo$` blessed (Greptile review, PR #338,
+/// comment 4903601694).
 ///
 /// Used by [`Pattern::matches`] to refuse the blessed allow-list for any
 /// command whose flags could be assembled at runtime, since an `exclude`
-/// regex only sees the command as written (second-opinion review on PR #338:
-/// `git grep $'\x2dO<cmd>' foo` ran the pager and was auto-allowed).
+/// regex only sees the command as written (second-opinion reviews on
+/// PR #338: `git grep $'\x2dO<cmd>' foo` and `git grep {-O<cmd>,} foo` both
+/// ran the pager and were auto-allowed).
 fn has_unquoted_expansion(s: &str) -> bool {
-    let mut chars = s.chars();
+    let mut chars = s.chars().peekable();
     let (mut single, mut double) = (false, false);
     while let Some(c) = chars.next() {
         match c {
@@ -844,7 +853,14 @@ fn has_unquoted_expansion(s: &str) -> bool {
             '\\' if !single => {
                 chars.next();
             }
-            '$' | '`' if !single => return true,
+            '`' if !single => return true,
+            '$' if !single => match chars.peek() {
+                None => {}
+                Some(n) if n.is_whitespace() => {}
+                Some('"') if double => {}
+                Some(_) => return true,
+            },
+            '{' if !single && !double => return true,
             _ => {}
         }
     }
@@ -17637,6 +17653,16 @@ mod tests {
             "git grep $(echo -O)/bin/sh foo",
             "git grep `echo -O`/bin/sh foo",
             r#"git grep "$x" foo"#,
+            // Brace expansion: bash drops the empty alternative, so
+            // `{-O/bin/sh,}` is exactly `-O/bin/sh` (second-opinion review).
+            "git grep {-O/bin/sh,} foo",
+            "git log {--output=/tmp/x,}",
+            "git grep --op{en,}=/bin/sh foo",
+            // `$` followed by something that can start an expansion.
+            "git grep $1 foo",
+            "git grep $$ foo",
+            "git grep $? foo",
+            r#"git grep $"x" foo"#,
         ] {
             assert!(has_unquoted_expansion(s), "should flag expansion: {s}");
         }
@@ -17651,6 +17677,15 @@ mod tests {
             r#"git grep "\$HOME" x"#,
             "git grep '$(not run)' x",
             "git grep -n foo",
+            // A `$` that cannot start an expansion is a literal end-of-line
+            // anchor (Greptile review, PR #338, comment 4903601694).
+            "git grep foo$",
+            r#"git grep "foo$""#,
+            "git grep foo$ bar",
+            // Braces that are quoted or escaped are literal.
+            "git grep 'a{1,3}' x",
+            r#"git grep "a{1,3}" x"#,
+            r"git grep a\{1,3\} x",
         ] {
             assert!(!has_unquoted_expansion(s), "should not flag: {s}");
         }
@@ -17670,6 +17705,11 @@ mod tests {
             "git grep ${x}=/bin/sh foo",
             "git log $'--output=/tmp/x'",
             "git log --output=$(echo /tmp/x)",
+            // Brace expansion needs no file and no variable (second-opinion
+            // review on PR #338, confirmed against real bash + git).
+            "git grep {-O/bin/sh,} foo",
+            "git grep --op{en,}=/bin/sh foo",
+            "git log {--output=/tmp/x,}",
         ] {
             assert!(
                 !al.iter().any(|p| p.matches(cmd)),
@@ -17681,10 +17721,45 @@ mod tests {
     #[test]
     fn builtin_allow_single_quoted_dollar_still_blessed() {
         let al = builtin_allow();
-        for cmd in ["git grep 'foo$' bar", "git grep -e 'a\\$b' x"] {
+        for cmd in [
+            "git grep 'foo$' bar",
+            "git grep -e 'a\\$b' x",
+            // A trailing `$` is an end-of-line anchor, not an expansion
+            // (Greptile review, PR #338, comment 4903601694).
+            "git grep foo$",
+            "git grep \"foo$\"",
+            "git grep foo$ bar",
+            "git grep 'a{1,3}' x",
+        ] {
             assert!(
                 al.iter().any(|p| p.matches(cmd)),
-                "a `$` inside single quotes is literal and must stay blessed: {cmd}"
+                "literal `$`/braces must stay blessed: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_allow_git_grep_op_prefix_stays_conservative_after_dashdash_and_e() {
+        // Greptile review, PR #338, comment 4903550082 suggested reading
+        // options only before `--` and skipping `-e` values, so that
+        // `git grep -- --option` keeps its approval. That is unsafe without
+        // a full option parser, because `-e` and `-f` take `--` itself as
+        // their value, which leaves a LIVE option after it. Verified with
+        // real git 2.39.2 (pager `echo`): `git grep -e -- --op=echo f` and
+        // `git grep -f -- --op=echo f` both run the pager. So a `--op`
+        // prefix anywhere stays excluded; the cost is an extra prompt for
+        // searches whose text happens to start `--op`.
+        let al = builtin_allow();
+        for cmd in [
+            "git grep -e -- --op=/bin/sh foo",
+            "git grep -f -- --op=/bin/sh foo",
+            // The accepted false positives, documented rather than hidden.
+            "git grep -- --option",
+            "git grep -e --option",
+        ] {
+            assert!(
+                !al.iter().any(|p| p.matches(cmd)),
+                "must stay excluded (conservative): {cmd}"
             );
         }
     }
