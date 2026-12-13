@@ -888,33 +888,58 @@ fn has_unquoted_expansion(s: &str) -> bool {
     let joined = strip_line_continuations(s);
     let mut chars = joined.chars().peekable();
     let (mut single, mut double) = (false, false);
-    // Brace-expression tracking: an unquoted `{` seen, then an unquoted `,`
-    // or `..` after it; a later unquoted `}` completes the expression.
-    let (mut brace_open, mut brace_sep) = (false, false);
+    let mut braces = BraceScan::default();
     while let Some(c) = chars.next() {
         match c {
             '\'' if !double => single = !single,
             '"' if !single => double = !double,
-            '\\' if !single => {
+            _ if single => {}
+            '\\' => {
                 chars.next();
             }
-            '`' if !single => return true,
-            '$' if !single => match chars.peek() {
-                None => {}
-                Some(n) if n.is_whitespace() => {}
-                Some('"') if double => {}
-                Some(_) => return true,
-            },
-            '{' if !single && !double => brace_open = true,
-            ',' if brace_open && !single && !double => brace_sep = true,
-            '.' if brace_open && !single && !double && chars.peek() == Some(&'.') => {
-                brace_sep = true;
-            }
-            '}' if brace_open && brace_sep && !single && !double => return true,
+            '`' => return true,
+            '$' if dollar_begins_expansion(chars.peek().copied(), double) => return true,
+            _ if !double && braces.feed(c, chars.peek().copied()) => return true,
             _ => {}
         }
     }
     false
+}
+
+/// Whether a `$` followed by `next` can begin an expansion. A `$` at the very
+/// end, before whitespace, or directly before the closing `"` of a
+/// double-quoted string is a literal.
+fn dollar_begins_expansion(next: Option<char>, in_double: bool) -> bool {
+    match next {
+        None => false,
+        Some(n) if n.is_whitespace() => false,
+        Some('"') if in_double => false,
+        Some(_) => true,
+    }
+}
+
+/// Tracks an unquoted brace expression across the characters of a command:
+/// an unquoted `{`, then an unquoted `,` or `..`, then a later unquoted `}`.
+/// The state never resets, so it can only over-flag, never under-flag.
+#[derive(Default)]
+struct BraceScan {
+    open: bool,
+    sep: bool,
+}
+
+impl BraceScan {
+    /// Feeds one unquoted character (with a one-char lookahead); returns true
+    /// once the character completes an expandable brace expression.
+    fn feed(&mut self, c: char, next: Option<char>) -> bool {
+        match c {
+            '{' => self.open = true,
+            ',' if self.open => self.sep = true,
+            '.' if self.open && next == Some('.') => self.sep = true,
+            '}' if self.open && self.sep => return true,
+            _ => {}
+        }
+        false
+    }
 }
 
 /// Removes quote *syntax* from `s` — the `'`/`"` delimiters a shell would
