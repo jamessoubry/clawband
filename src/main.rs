@@ -828,15 +828,22 @@ impl Pattern {
 
 /// True when `s` contains something the shell would expand at runtime into
 /// text the written command does not show: a `$` or backtick outside single
-/// quotes, or a `{` outside all quotes (brace expansion). Backslash-escaped
-/// characters are skipped. Covers `$var`, `${var}`, `$(...)`, backticks,
-/// ANSI-C `$'...'` and `{a,b}`.
+/// quotes, or an unquoted brace expression. Backslash-escaped characters are
+/// skipped. Covers `$var`, `${var}`, `$(...)`, backticks, ANSI-C `$'...'`,
+/// `{a,b}` and `{O..O}`.
 ///
 /// A `$` that cannot begin an expansion is literal and not flagged: one at
 /// the very end of the text, one followed by whitespace, or one directly
 /// before the closing `"` of a double-quoted string. That keeps the common
 /// end-of-line regex `git grep foo$` blessed (Greptile review, PR #338,
 /// comment 4903601694).
+///
+/// Likewise a lone `{` or a `{...}` with no separator is literal: bash only
+/// expands a brace expression that has an unquoted `,` or `..` between an
+/// unquoted `{` and a later unquoted `}`, so `git grep -E foo{2}` and
+/// `git grep foo{bar` are not flagged (Greptile review, PR #338, comment
+/// 4903701307). This errs towards flagging: any unquoted `,` or `..` after an
+/// unquoted `{` and before a later unquoted `}` counts, even across words.
 ///
 /// Used by [`Pattern::matches`] to refuse the blessed allow-list for any
 /// command whose flags could be assembled at runtime, since an `exclude`
@@ -846,6 +853,9 @@ impl Pattern {
 fn has_unquoted_expansion(s: &str) -> bool {
     let mut chars = s.chars().peekable();
     let (mut single, mut double) = (false, false);
+    // Brace-expression tracking: an unquoted `{` seen, then an unquoted `,`
+    // or `..` after it; a later unquoted `}` completes the expression.
+    let (mut brace_open, mut brace_sep) = (false, false);
     while let Some(c) = chars.next() {
         match c {
             '\'' if !double => single = !single,
@@ -860,7 +870,12 @@ fn has_unquoted_expansion(s: &str) -> bool {
                 Some('"') if double => {}
                 Some(_) => return true,
             },
-            '{' if !single && !double => return true,
+            '{' if !single && !double => brace_open = true,
+            ',' if brace_open && !single && !double => brace_sep = true,
+            '.' if brace_open && !single && !double && chars.peek() == Some(&'.') => {
+                brace_sep = true;
+            }
+            '}' if brace_open && brace_sep && !single && !double => return true,
             _ => {}
         }
     }
@@ -17658,6 +17673,10 @@ mod tests {
             "git grep {-O/bin/sh,} foo",
             "git log {--output=/tmp/x,}",
             "git grep --op{en,}=/bin/sh foo",
+            // Sequence expressions expand too: `-{O..O}/bin/sh` is
+            // `-O/bin/sh`.
+            "git grep -{O..O}/bin/sh foo",
+            "git grep -{a..c}x foo",
             // `$` followed by something that can start an expansion.
             "git grep $1 foo",
             "git grep $$ foo",
@@ -17686,6 +17705,15 @@ mod tests {
             "git grep 'a{1,3}' x",
             r#"git grep "a{1,3}" x"#,
             r"git grep a\{1,3\} x",
+            // A lone `{` or a `{...}` with no unquoted `,` or `..` is not a
+            // brace expression, so bash passes it through unchanged
+            // (Greptile review, PR #338, comment 4903701307).
+            "git grep -E foo{2}",
+            "git grep foo{bar",
+            "git grep foo}bar",
+            "git grep -E x{",
+            "git grep -E 'x{1,2}'",
+            "git grep -E foo.bar{2}",
         ] {
             assert!(!has_unquoted_expansion(s), "should not flag: {s}");
         }
@@ -17710,6 +17738,7 @@ mod tests {
             "git grep {-O/bin/sh,} foo",
             "git grep --op{en,}=/bin/sh foo",
             "git log {--output=/tmp/x,}",
+            "git grep -{O..O}/bin/sh foo",
         ] {
             assert!(
                 !al.iter().any(|p| p.matches(cmd)),
@@ -17730,6 +17759,9 @@ mod tests {
             "git grep \"foo$\"",
             "git grep foo$ bar",
             "git grep 'a{1,3}' x",
+            // Literal braces that bash does not expand.
+            "git grep -E foo{2}",
+            "git grep foo{bar",
         ] {
             assert!(
                 al.iter().any(|p| p.matches(cmd)),

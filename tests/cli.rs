@@ -5504,12 +5504,29 @@ fn e2e_builtin_allow_brace_expanded_flag_not_blessed() {
     for cmd in [
         "git grep {-O/bin/sh,} foo",
         "git grep --op{en,}=/bin/sh foo",
+        // A sequence expression builds the flag too: `-{O..O}` is `-O`.
+        "git grep -{O..O}/bin/sh foo",
     ] {
         let out = run(&bash(cmd), &[]);
         assert_ne!(
             decision(&out),
             Some("allow"),
             "brace-expanded flag must not be blessed: {cmd}: {out}"
+        );
+    }
+}
+
+#[test]
+fn e2e_builtin_allow_literal_braces_still_blessed() {
+    // Greptile review, PR #338, comment 4903701307: bash passes a lone `{`
+    // or a `{...}` with no `,`/`..` through unchanged, so these are plain
+    // read-only searches.
+    for cmd in ["git grep -E foo{2}", "git grep foo{bar"] {
+        let out = run(&bash(cmd), &[]);
+        assert_eq!(
+            decision(&out),
+            Some("allow"),
+            "literal braces must pass silently: {cmd}: {out}"
         );
     }
 }
