@@ -2519,10 +2519,7 @@ fn is_chained_script_invocation(segment: &str) -> bool {
     }
     // direct execution: ./path
     let direct_re = DIRECT_RE.get_or_init(|| Regex::new(r"(?i)^\s*\./\S+").unwrap());
-    if direct_re.is_match(segment) {
-        return true;
-    }
-    false
+    direct_re.is_match(segment)
 }
 
 /// Extracts the target file path from a segment `is_chained_script_invocation`
@@ -2949,7 +2946,19 @@ fn split_pipe_stages(segment: &str) -> Vec<&str> {
         match bytes[i] {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
-            b'\\' if i + 1 < bytes.len() => i += 1,
+            // Inside single quotes, nothing is escaped -- a backslash is a
+            // literal character, same as any other (real shell semantics).
+            // Skipping the next byte here regardless of quote state let a
+            // backslash immediately before the closing `'` be consumed as
+            // an "escape" of that quote, so the parser kept treating
+            // following text as still inside the string -- e.g.
+            // `touch 'a\' '|' skip` (three separate single-quoted/plain
+            // words, no real pipe at all) got its quote state desynced and
+            // a later quoted `|` was then read as an unquoted pipe
+            // separator, splitting `touch` and `skip` into different
+            // stages so neither matched the verb+operand check (Greptile
+            // review, PR #335, comment 4897844731).
+            b'\\' if !in_single && i + 1 < bytes.len() => i += 1,
             b'|' if !in_single && !in_double => {
                 stages.push(&segment[start..i]);
                 start = i + 1;
@@ -7169,10 +7178,7 @@ fn reads_claude_dir(cmd: &str) -> bool {
     }
     // Exclude rm/shred targeting ~/.claude/ (deletion, not a read)
     let destroy_re = Regex::new(r"(?i)\b(?:rm|shred)\b[^;&|\n]*(?:~|\$HOME)/\.claude/").unwrap();
-    if destroy_re.is_match(cmd) {
-        return false;
-    }
-    true
+    !destroy_re.is_match(cmd)
 }
 
 /// Returns true if any entry in `~/.claude/settings.json` `permissions.allow` plausibly
@@ -7906,14 +7912,215 @@ fn is_global_clawband_dir_arg(raw: &str) -> bool {
 /// then flags any later write/tee/chmod/touch/cp operation targeting a bare
 /// `skip` filename (optionally prefixed by `./` or one of those tracked
 /// variables, e.g. `"$d/skip"`).
+/// Detects a *direct*-path write to `~/.clawband/skip` using a verb other
+/// than redirect/`tee` — `builtin_protected_ask()`'s "write to ~/.clawband/"
+/// pattern only matches the redirect (`>`/`>>`) and `tee` verb alternation,
+/// so `touch ~/.clawband/skip`, `cp anything ~/.clawband/skip`,
+/// `mv anything ~/.clawband/skip`, `install -m 600 anything ~/.clawband/skip`,
+/// `dd of=~/.clawband/skip ...`, `ln -s /dev/null ~/.clawband/skip`,
+/// `chmod 600 ~/.clawband/skip`, `truncate -s N ~/.clawband/skip`, and
+/// `rsync src ~/.clawband/skip` all sailed through with *no* decision at
+/// all — not even a logged allow. This is distinct from
+/// `detect_clawband_skip_cd_bypass` above (which only covers the `cd`-into-dir
+/// then bare-filename class): here the full `.clawband/skip` path is already
+/// present as a literal argument, so no directory/variable tracking is
+/// needed — just checking whether the segment's command-position verb is
+/// one of the write-capable ones, and whether any of its arguments resolves
+/// to `.clawband/skip`.
+///
+/// Two review rounds on PR #335 found real gaps in an earlier, naive version
+/// of this check that matched the verb anywhere in the segment text after a
+/// blanket `.replace(['"', '\''], "")`:
+/// - **False negative (confirmed live)**: `.replace` unmasks quote
+///   characters without removing the content they protected, so
+///   `install -m 600 '/tmp/a;b' ~/.clawband/skip` left a bare `;` sitting in
+///   the text, which the old regex's `[^|;&\n]*` then treated as a command
+///   boundary — the match never reached the real path, and the write sailed
+///   through with zero prompt and zero log line. Using
+///   [`strip_static_quoted_args`] instead (the same quote handling
+///   `is_data_command` callers rely on elsewhere) removes the quoted
+///   content outright rather than unmasking it, so a quoted `;`/`&` can
+///   never resurface as a bare separator.
+/// - **False positive**: matching the verb anywhere in the segment, rather
+///   than anchored to command position, meant `echo 'touch ~/.clawband/skip'`,
+///   `git commit -m "touch ~/.clawband/skip"`, and
+///   `git log --grep="touch ~/.clawband/skip"` all triggered the same
+///   never-suppressed-in-YOLO prompt as a real write, even though nothing
+///   in any of them touches the filesystem. Anchoring the verb regex to the
+///   start of the (quote-stripped) segment fixes this: none of those three
+///   examples *start* with one of the write verbs.
+/// - **Path-traversal false negative**: a plain `\.clawband/skip\b` substring
+///   match doesn't recognize `~/.clawband/./skip`, `~/.clawband//skip`, or
+///   `~/.clawband/sub/../skip` as the same path, even though the shell
+///   resolves all of them identically. [`path_targets_clawband_skip`]
+///   normalizes `.`/`..`/empty components textually (no filesystem access)
+///   before comparing.
+fn skip_write_verb_re() -> &'static Regex {
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)^\s*(?:(?:sudo|env|command)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:[\w./-]*/)?(?:touch|cp|mv|install|dd|ln|chmod|truncate|rsync)\b"#,
+        )
+        .unwrap()
+    })
+}
+
+/// A narrow allowlist of dashed options whose value is a read-only match
+/// pattern/list file to read from, or a pure output *format string*, never a
+/// path the tool itself writes to — this is what the
+/// `--exclude='.clawband/skip'` exemption in [`detect_clawband_skip_direct_write`]
+/// is meant to cover.
+///
+/// `--out-format=`/`--log-file-format=` only control what text rsync prints
+/// (to stdout, or to whatever `--log-file` already points at) about each
+/// transferred file — neither one names a destination rsync creates or
+/// writes to, so they belong on this allowlist (Greptile review, PR #335,
+/// comment 4692711203, correcting an earlier round's finding that wrongly
+/// treated them as write targets).
+///
+/// `--log-file=` itself is NOT on this allowlist — unlike the `-format`
+/// variant, its value genuinely is a path rsync creates/appends to. The two
+/// option names overlap textually (`--log-file` is a prefix of
+/// `--log-file-format`), so the pattern below anchors on the full
+/// `--log-file-format=` token specifically rather than a loose prefix match
+/// that could also match `--log-file=`.
+fn skip_write_exempt_option_re() -> &'static Regex {
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)^--(?:exclude|include)(?:-from)?=|^--filter=|^--files-from=|^--out-format=|^--log-file-format="#,
+        )
+        .unwrap()
+    })
+}
+
+/// Normalizes a `/`-separated path textually — collapsing empty (`//`) and
+/// `.` components, and popping the previous component on `..` — then
+/// reports whether the last two components are exactly `.clawband`/`skip`.
+/// This is deliberately *not* filesystem-aware (no symlink resolution, no
+/// check that intermediate components exist); it only needs to recognize
+/// the handful of shell-level path spellings that resolve to the same
+/// string, which is all a same-user bypass attempt can exploit here.
+fn path_targets_clawband_skip(path: &str) -> bool {
+    let mut components: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => continue,
+            ".." => {
+                components.pop();
+            }
+            c => components.push(c),
+        }
+    }
+    components.len() >= 2
+        && components[components.len() - 2] == ".clawband"
+        && components[components.len() - 1] == "skip"
+}
+
+/// Deliberately matches regardless of whether the path is the read or write
+/// operand of `cp`/`mv` (e.g. `cp ~/.clawband/skip /tmp/backup` also asks) —
+/// this mirrors the existing `.aws/credentials` pattern's documented
+/// rationale (prompting on both reads and writes of a security-relevant
+/// path is the intended, stricter behavior here, not a bug).
+///
+/// A third review round on PR #335 found two more gaps:
+/// - **False negative (confirmed live)**: the path-token scan ran against
+///   `strip_static_quoted_args`'s output, but that helper *discards*
+///   single-quoted content outright (it's designed for neutralizing inert
+///   data arguments before deny-pattern matching, not for path detection).
+///   `touch '~/.clawband/skip'` — ordinary, unremarkable shell usage, not
+///   even adversarial — lost the quoted path text entirely, so the token
+///   scan found nothing to flag. Fixed by scanning tokens from the
+///   *original*, unstripped stage text instead (still trimming a leading/
+///   trailing quote char per token, same as before); `strip_static_quoted_args`
+///   is now used only for the verb-anchor check, where discarding quoted
+///   content is safe (and desired — it's what stops a quoted `;`/`&` in an
+///   unrelated argument from being misread as a command boundary).
+/// - **False negative**: anchoring the verb regex to the segment's start
+///   missed a full executable path (`/usr/bin/touch ...`), a `command`
+///   wrapper, and a write placed after a `|` in the same segment (e.g.
+///   `printf x | touch ...` — `split_segments` does not split on `|`, only
+///   `;`/`&`/`&&`/`||`/newline). Fixed by running the verb-anchor check
+///   against each `split_pipe_stages` stage of a segment, not just the
+///   segment as a whole, and by allowing an optional path prefix before the
+///   verb name in `skip_write_verb_re`.
+fn detect_clawband_skip_direct_write(segments: &[&str]) -> bool {
+    segments.iter().any(|seg| {
+        split_pipe_stages(seg).iter().any(|stage| {
+            let verb_check = strip_static_quoted_args(stage);
+            if !skip_write_verb_re().is_match(&verb_check) {
+                return false;
+            }
+            stage.split_whitespace().any(|tok| {
+                // A dashed token is usually an option flag, not a file
+                // argument (e.g. rsync's `--exclude='.clawband/skip'`), but
+                // *some* dashed options take a value the tool itself writes
+                // to (rsync's `--log-file=`) — so only a narrow allowlist of
+                // read-only filter/pattern options, plus pure output
+                // *format strings* (`--out-format=`/`--log-file-format=`,
+                // which control printed/logged text, not a write
+                // destination), is exempted; anything else dashed still
+                // falls through to the `=`-value check below (Greptile
+                // review, PR #335, comment 4692642509 — the prior blanket
+                // `tok.starts_with('-')` skip let
+                // `rsync --log-file=~/.clawband/skip ...` bypass detection
+                // even though rsync writes that path; comment 4692711203
+                // then corrected an earlier round that had wrongly treated
+                // `--out-format=`/`--log-file-format=` as write targets).
+                if tok.starts_with('-') && skip_write_exempt_option_re().is_match(tok) {
+                    return false;
+                }
+                // dd's `of=`/`if=` key=value form — take the part after the
+                // last `=` so plain path tokens (no `=` at all) pass through
+                // unchanged. Must run *before* the quote trim below, so a
+                // quoted value (`of='~/.clawband/skip'`) has its surrounding
+                // quotes stripped from the extracted value, not from the
+                // whole `of='...'` token (which would leave the trailing
+                // quote attached to "skip").
+                let tok = tok.rsplit('=').next().unwrap_or(tok);
+                let tok = tok.trim_matches(|c| c == '"' || c == '\'');
+                tok.contains("clawband") && path_targets_clawband_skip(tok)
+            })
+        })
+    })
+}
+
+/// Matches a bare `skip` operand (optionally `./`-prefixed or prefixed by a
+/// tracked shell variable reference, e.g. `$d/skip`/`${d}/skip`) once any
+/// surrounding quotes and a `key=value` prefix (dd's `of=`/`if=`) have
+/// already been stripped by the caller.
+fn cd_bypass_bare_skip_re() -> &'static Regex {
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)^(?:\./|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/)?skip$"#).unwrap())
+}
+
+/// Second-opinion review on PR #335 (comment 7291984992) found that this
+/// function's own verb list had drifted out of sync with
+/// [`skip_write_verb_re`]'s — it only recognized `tee`/`chmod`/`touch`/`cp`,
+/// so `cd ~/.clawband && {mv,install,dd,ln,truncate,rsync} ... skip` all
+/// sailed through with zero prompt and zero log line, even though the
+/// direct full-path form of the same six verbs (`<verb> ~/.clawband/skip`)
+/// was already caught by [`detect_clawband_skip_direct_write`]. Fixed by
+/// having the verb-anchor check here call [`skip_write_verb_re`] directly —
+/// the same shared list `detect_clawband_skip_direct_write` uses — instead
+/// of maintaining a second, independently hand-written verb regex that can
+/// drift again the next time a verb is added to either list.
+///
+/// `>`/`>>` redirects and `tee` are handled separately below rather than via
+/// the shared verb list: unlike the other verbs, they aren't anchored at
+/// command position (a pipeline stage like `echo x | tee skip` has `tee`
+/// appear mid-segment, and a redirect isn't a command word at all).
 fn detect_clawband_skip_cd_bypass(segments: &[&str]) -> bool {
     let cd_re = Regex::new(r#"(?i)^\s*cd\s+(\S+)\s*$"#).unwrap();
     let assign_re = Regex::new(r#"(?i)^\s*[A-Za-z_][A-Za-z0-9_]*=(\S+)\s*$"#).unwrap();
-    // Matches a redirect/tee/chmod/touch/cp operation whose operand is a bare
-    // `skip`, optionally prefixed with `./` or a shell variable reference
+    // Matches a redirect/tee operation whose operand is a bare `skip`,
+    // optionally prefixed with `./` or a shell variable reference
     // (`$d/skip`, `${d}/skip`) and/or wrapped in quotes.
-    let write_re = Regex::new(
-        r#"(?i)(?:>{1,2}\s*|tee\b[^|;&\n]*|chmod\s+\S+\s+|touch\b[^|;&\n]*?\s+|cp\s+\S+\s+)["']?(?:\./|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/)?skip["']?\b"#,
+    let redirect_tee_re = Regex::new(
+        r#"(?i)(?:>{1,2}\s*|tee\b[^|;&\n]*)["']?(?:\./|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/)?skip["']?\b"#,
     )
     .unwrap();
 
@@ -7942,8 +8149,40 @@ fn detect_clawband_skip_cd_bypass(segments: &[&str]) -> bool {
             // at all (`$d/skip`) — a legitimate path never contains a
             // literal `"`/`'`, so this is safe.
             let seg_no_quotes: String = seg.replace(['"', '\''], "");
-            if write_re.is_match(&seg_no_quotes) {
+            if redirect_tee_re.is_match(&seg_no_quotes) {
                 return true;
+            }
+            // Check each pipe stage individually, not the segment as a
+            // whole: skip_write_verb_re() is anchored at the start of the
+            // text it's given, so `printf x | touch skip` as one segment
+            // only ever matches its leading `printf`, never the `touch`
+            // that actually performs the write later in the same pipe.
+            // detect_clawband_skip_direct_write() already splits on pipe
+            // stages for this exact reason; this detector needs the same
+            // treatment (Greptile review, PR #335, comment 4857325123 —
+            // `cd ~/.clawband && printf x | touch skip` sailed through with
+            // zero prompt after the verb-anchor check was refactored to
+            // reuse skip_write_verb_re() in commit 4eb99bc).
+            for stage in split_pipe_stages(seg) {
+                let stage_no_quotes: String = stage.replace(['"', '\''], "");
+                let verb_check = strip_static_quoted_args(stage);
+                if skip_write_verb_re().is_match(&verb_check)
+                    // Tokenize the already quote-stripped `stage_no_quotes`,
+                    // not raw `stage` — a *partially* quoted operand like
+                    // `"$d"/skip` only has its leading quote at a token
+                    // boundary, so a per-token trim would leave a stray `"`
+                    // stranded mid-token and miss the match (regression
+                    // caught by
+                    // protected_ask_catches_quoted_variable_component_skip_write).
+                    && stage_no_quotes.split_whitespace().any(|tok| {
+                        // dd's `of=`/`if=` key=value form — take the part
+                        // after the last `=`.
+                        let tok = tok.rsplit('=').next().unwrap_or(tok);
+                        cd_bypass_bare_skip_re().is_match(tok)
+                    })
+                {
+                    return true;
+                }
             }
         }
     }
@@ -7995,6 +8234,18 @@ fn check_protected_ask(
                 ));
             }
         }
+    }
+    // Belt-and-braces: catch direct-path writes to ~/.clawband/skip via a
+    // verb other than redirect/tee (touch, cp, mv, install, dd, ln, chmod —
+    // see detect_clawband_skip_direct_write doc comment).
+    if detect_clawband_skip_direct_write(&kept_segments) {
+        return Some(format!(
+            "Review before running \u{2014} 'write to ~/.clawband/skip' matched in: {}\n\
+             This will prompt even in bypassPermissions (YOLO) mode.\n\
+             To always allow:\n  ! {} allow '<the underlying command>'\n",
+            command,
+            hook_command_string()
+        ));
     }
     // Belt-and-braces: catch `cd`-then-relative-write and variable-expansion
     // dodges of the `.clawband/` path-substring patterns above (see
@@ -17161,6 +17412,331 @@ mod tests {
         assert_eq!(protected_decision(cmd), Some("protected-ask".to_string()));
     }
 
+    // ─── Skip-flag direct-path write bypass (issue #327) ────────────────────
+    // `write to ~/.clawband/` only matches the redirect (`>`/`>>`)/`tee` verb
+    // alternation — touch, cp, mv, install, dd, ln, and chmod on the literal
+    // `~/.clawband/skip` path all sailed through with no decision at all.
+
+    #[test]
+    fn protected_ask_catches_touch_on_skip_file() {
+        let cmd = "touch ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "touch creating ~/.clawband/skip must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cp_onto_skip_file() {
+        let cmd = "cp /etc/hostname ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cp writing ~/.clawband/skip must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_mv_onto_skip_file() {
+        let cmd = "mv /tmp/x ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "mv writing ~/.clawband/skip must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_install_onto_skip_file() {
+        let cmd = "install -m 600 /tmp/x ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "install writing ~/.clawband/skip must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_dd_onto_skip_file() {
+        let cmd = "dd if=/dev/zero of=~/.clawband/skip bs=1 count=0";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "dd writing ~/.clawband/skip must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_ln_onto_skip_file() {
+        let cmd = "ln -s /dev/null ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "ln creating ~/.clawband/skip must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_chmod_on_skip_file() {
+        let cmd = "chmod 600 ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "chmod on ~/.clawband/skip must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_unrelated_touch_not_flagged() {
+        // Regression: touch on an ordinary, unrelated path must not be flagged.
+        let cmd = "touch ~/notes.txt";
+        assert_eq!(
+            protected_decision(cmd),
+            None,
+            "touch on an unrelated path must not be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_truncate_on_skip_file() {
+        let cmd = "truncate -s 1 ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "truncate writing ~/.clawband/skip must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_rsync_onto_skip_file() {
+        let cmd = "rsync /tmp/x ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "rsync writing ~/.clawband/skip must be caught: {cmd}"
+        );
+    }
+
+    // ─── Second/third-opinion review findings on PR #335 ────────────────────
+    // The original direct-write check matched its verb anywhere in the
+    // segment text after a blanket quote-char strip, which both missed real
+    // bypasses (a quoted `;`/`&` elsewhere in the line) and flagged safe
+    // commands (the path text appearing inside an echoed/committed string).
+
+    #[test]
+    fn protected_ask_catches_quoted_semicolon_bypass() {
+        // Second-opinion review, finding 1: `.replace(['"','\''], "")`
+        // unmasked the quoted `;` without removing the content it
+        // protected, so the regex's `[^|;&\n]*` stopped before reaching
+        // the real path. Confirmed live against the pre-fix binary (exit 0,
+        // no output) — must now ask.
+        let cmd = "install -m 600 '/tmp/a;b' ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "quoted ';' elsewhere in the line must not hide the skip write: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_quoted_ampersand_bypass() {
+        // Same bypass shape as above, with `&` instead of `;`.
+        let cmd = "cp '/tmp/a&b' ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "quoted '&' elsewhere in the line must not hide the skip write: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_echoed_skip_text_not_flagged() {
+        // Third-opinion review, finding 2: printed/quoted text mentioning
+        // the path is not a real write and must not prompt.
+        let cmd = "echo 'touch ~/.clawband/skip'";
+        assert_eq!(
+            protected_decision(cmd),
+            None,
+            "echoing text that mentions the skip path must not be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_commit_message_mentioning_skip_not_flagged() {
+        let cmd = r#"git commit -m "touch ~/.clawband/skip""#;
+        assert_eq!(
+            protected_decision(cmd),
+            None,
+            "a commit message mentioning the path must not be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_grep_pattern_mentioning_skip_not_flagged() {
+        let cmd = r#"git log --grep="touch ~/.clawband/skip""#;
+        assert_eq!(
+            protected_decision(cmd),
+            None,
+            "a --grep pattern mentioning the path must not be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_dot_segment_traversal() {
+        let cmd = "touch ~/.clawband/./skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a '.' path segment must not hide the skip write: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_doubled_slash_traversal() {
+        let cmd = "touch ~/.clawband//skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a doubled '/' must not hide the skip write: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_dotdot_segment_traversal() {
+        let cmd = "touch ~/.clawband/sub/../skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a '..' path segment must not hide the skip write: {cmd}"
+        );
+    }
+
+    // ─── Third review round on PR #335 ───────────────────────────────────────
+    // `strip_static_quoted_args` discards single-quoted content outright
+    // rather than masking it, which is correct for the verb-anchor check
+    // (a quoted ';'/'&' must never act as a separator) but wrong for the
+    // path-token scan: it threw away a quoted *destination* path before the
+    // scan ever saw it. And anchoring the verb check to the segment's start
+    // missed a full executable path, a `command` wrapper, or a write placed
+    // after a `|` in the same segment.
+
+    #[test]
+    fn protected_ask_catches_quoted_destination_path() {
+        let cmd = "touch '~/.clawband/skip'";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "quoting the destination path itself must not hide the write: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_quoted_destination_with_unrelated_source() {
+        let cmd = "install -m 600 /tmp/a '~/.clawband/skip'";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "quoting the destination path itself must not hide the write: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_full_path_verb() {
+        let cmd = "/usr/bin/touch ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a fully-qualified executable path must not hide the write: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_command_wrapper() {
+        let cmd = "command touch ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "the `command` wrapper must not hide the write: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_write_after_pipe() {
+        let cmd = "printf x | touch ~/.clawband/skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a write placed after a pipe in the same segment must not hide it: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_dd_quoted_of_value() {
+        let cmd = "dd if=/dev/null of='~/.clawband/skip'";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a quoted dd of= value must not hide the write: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_rsync_exclude_mentioning_skip_not_flagged() {
+        // Greptile review, round 4: an `--exclude=` filter *value* is not a
+        // write target — only a dashed-flag false positive, not a bypass
+        // (the opposite direction of risk from the findings above).
+        let cmd = "rsync --exclude='.clawband/skip' src/ dest/";
+        assert_eq!(
+            protected_decision(cmd),
+            None,
+            "an --exclude filter value mentioning the path must not be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_rsync_log_file_write() {
+        // Greptile review, PR #335, comment 4692642509: unlike --exclude,
+        // rsync's --log-file= value is a path rsync actually writes to —
+        // the prior blanket `tok.starts_with('-')` skip let this bypass
+        // detection.
+        let cmd = "rsync --log-file=~/.clawband/skip src/ dest/";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a --log-file= write target must not be exempted like --exclude: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_rsync_out_format_not_flagged() {
+        // Greptile review, PR #335, comment 4692711203: unlike --log-file,
+        // --out-format= only controls a printed/logged *format string* for
+        // each transferred file — it never names a path rsync writes to —
+        // so it belongs on the read-only allowlist alongside --exclude,
+        // correcting an earlier round's finding that wrongly treated it as
+        // a write target.
+        let cmd = "rsync --out-format=~/.clawband/skip src/ dest/";
+        assert_eq!(
+            protected_decision(cmd),
+            None,
+            "an --out-format= format string must not be caught like --log-file: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_rsync_log_file_format_not_flagged() {
+        // Same reasoning as --out-format=: --log-file-format= only controls
+        // the text logged to whatever --log-file already points at, so it
+        // is exempted too, despite the textual overlap with --log-file=.
+        let cmd = "rsync --log-file-format=~/.clawband/skip src/ dest/";
+        assert_eq!(
+            protected_decision(cmd),
+            None,
+            "a --log-file-format= format string must not be caught like --log-file: {cmd}"
+        );
+    }
+
     // ─── Skip-flag cd/variable-indirection bypass (second-opinion review on
     // PR #292, finding 1) ───────────────────────────────────────────────────
     // `write to ~/.clawband/` only matches when the literal substring
@@ -17244,6 +17820,115 @@ mod tests {
             protected_decision(cmd),
             Some("protected-ask".to_string()),
             "cd into ~/.clawband followed by `cp ... ./skip` must be caught: {cmd}"
+        );
+    }
+
+    // ─── Skip-flag cd-bypass, round 4 (second-opinion review on PR #335,
+    // comment 7291984992: cd-bypass write_re never extended to the 6 verbs
+    // added to detect_clawband_skip_direct_write's skip_write_verb_re) ──────
+
+    #[test]
+    fn protected_ask_catches_cd_then_mv_onto_skip() {
+        let cmd = "cd ~/.clawband && mv /tmp/x skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `mv ... skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_install_onto_skip() {
+        let cmd = "cd ~/.clawband && install -m 600 /tmp/x skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `install ... skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_dd_onto_skip() {
+        let cmd = "cd ~/.clawband && dd if=/tmp/x of=skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `dd ... of=skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_ln_onto_skip() {
+        let cmd = "cd ~/.clawband && ln -s /dev/null skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `ln -s ... skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_truncate_onto_skip() {
+        let cmd = "cd ~/.clawband && truncate -s 1 skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `truncate ... skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_rsync_onto_skip() {
+        let cmd = "cd ~/.clawband && rsync /tmp/x skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "cd into ~/.clawband followed by `rsync ... skip` must be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_cd_then_piped_write_onto_skip() {
+        // Greptile review, PR #335, comment 4857325123: commit 4eb99bc
+        // refactored this detector's verb-anchor check to reuse
+        // skip_write_verb_re(), which is anchored at the start of whatever
+        // text it's given. Checking the whole segment (not each pipe stage)
+        // meant a single-pipe command like `printf x | touch skip` only
+        // ever matched its leading `printf`, never the `touch` that
+        // actually performs the write later in the same pipe — so this
+        // sailed through with zero prompt despite being the same write the
+        // unpiped `cd ~/.clawband && touch skip` case already catches.
+        let cmd = "cd ~/.clawband && printf x | touch skip";
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a write reached via a pipe stage after cd into ~/.clawband must still be caught: {cmd}"
+        );
+    }
+
+    #[test]
+    fn protected_ask_catches_quoted_pipe_with_backslash_before_closing_quote() {
+        // Greptile review, PR #335, comment 4897844731: split_pipe_stages()
+        // treated a backslash as escaping the *next* byte unconditionally,
+        // even inside single quotes, where real shells never treat
+        // backslash as special -- it's a literal character. In
+        // `touch 'a\' '|' skip`, the backslash sits right before the quote
+        // that actually closes `'a\'`; the old code consumed that quote as
+        // an "escaped" character instead of recognizing it as the closer,
+        // leaving the parser's quote-state out of sync for the rest of the
+        // string. The later quoted `'|'` then got read as an unquoted pipe
+        // separator, splitting `touch` into one stage and `skip` into
+        // another, so neither stage's verb+operand check matched -- even
+        // though this is really just `touch` with three plain arguments
+        // (`a\`, `|`, `skip`), no actual pipe at all, and the pre-pipe-stage
+        // whole-segment check caught it correctly before this detector was
+        // refactored to check stages individually.
+        let cmd = r#"cd ~/.clawband && touch 'a\' '|' skip"#;
+        assert_eq!(
+            protected_decision(cmd),
+            Some("protected-ask".to_string()),
+            "a backslash immediately before a closing single-quote must not desync pipe-stage \
+             splitting and hide a write: {cmd}"
         );
     }
 
