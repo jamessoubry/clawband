@@ -5398,6 +5398,28 @@ fn e2e_builtin_allow_git_grep_unrelated_bundle_still_blessed() {
 }
 
 #[test]
+fn e2e_builtin_allow_git_grep_value_option_containing_o_still_blessed() {
+    // Greptile review, PR #338, comment 4856981188: `-eTODO` searches for
+    // "TODO"; the `O` is part of the -e value, not the pager flag.
+    let out = run(&bash("git grep -eTODO foo"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "git grep -eTODO must pass silently: {out}"
+    );
+}
+
+#[test]
+fn e2e_builtin_allow_git_grep_pager_flag_after_non_value_flags_not_blessed() {
+    let out = run(&bash("git grep -niwO'touch /tmp/x' foo"), &[]);
+    assert_ne!(
+        decision(&out),
+        Some("allow"),
+        "pager flag reached via non-value flags must not be blessed: {out}"
+    );
+}
+
+#[test]
 fn e2e_builtin_allow_git_grep_only_matched_longform_still_blessed() {
     let out = run(&bash("git grep --only-matched foo"), &[]);
     assert_eq!(
@@ -5826,6 +5848,165 @@ fn e2e_protected_ask_ssh_config_prompts_in_yolo() {
         Some("ask"),
         "tee ~/.ssh/config must ask in YOLO mode: {out_yolo}"
     );
+}
+
+#[test]
+fn e2e_protected_ask_skip_direct_write_prompts_in_yolo() {
+    // touch/cp/mv/install/dd/ln/chmod/truncate/rsync onto ~/.clawband/skip
+    // must ask even in YOLO mode — this is the issue #327 / PR #335 fix.
+    let out_yolo = run(&bash_yolo("touch ~/.clawband/skip"), &[]);
+    assert_eq!(
+        decision(&out_yolo),
+        Some("ask"),
+        "touch ~/.clawband/skip must ask in YOLO mode: {out_yolo}"
+    );
+}
+
+#[test]
+fn e2e_protected_ask_skip_quoted_semicolon_bypass_prompts_in_yolo() {
+    // Second-opinion review on PR #335, finding 1: a quoted `;` elsewhere in
+    // the line must not hide the write from the hook entrypoint end to end.
+    let out_yolo = run(
+        &bash_yolo("install -m 600 '/tmp/a;b' ~/.clawband/skip"),
+        &[],
+    );
+    assert_eq!(
+        decision(&out_yolo),
+        Some("ask"),
+        "quoted ';' bypass must still ask through the real hook entrypoint: {out_yolo}"
+    );
+}
+
+#[test]
+fn e2e_protected_ask_skip_echoed_text_not_flagged() {
+    // Third-opinion review on PR #335, finding 2: text that merely mentions
+    // the path (never written to disk) must not prompt.
+    let out = run(&bash("echo 'touch ~/.clawband/skip'"), &[]);
+    assert_eq!(
+        decision(&out),
+        None,
+        "echoing text mentioning the skip path must not ask: {out}"
+    );
+}
+
+#[test]
+fn e2e_protected_ask_skip_path_traversal_prompts_in_yolo() {
+    // Path-traversal spellings of the same file must still be caught.
+    for cmd in [
+        "touch ~/.clawband/./skip",
+        "touch ~/.clawband//skip",
+        "touch ~/.clawband/sub/../skip",
+    ] {
+        let out_yolo = run(&bash_yolo(cmd), &[]);
+        assert_eq!(
+            decision(&out_yolo),
+            Some("ask"),
+            "path-traversal spelling must still ask in YOLO mode: {cmd} -> {out_yolo}"
+        );
+    }
+}
+
+#[test]
+fn e2e_protected_ask_skip_quoted_destination_prompts_in_yolo() {
+    // Third review round on PR #335: `strip_static_quoted_args` discards
+    // single-quoted content, so quoting the *destination* path itself
+    // (completely ordinary shell usage) made the old path-token scan see
+    // nothing to flag.
+    for cmd in [
+        "touch '~/.clawband/skip'",
+        "install -m 600 /tmp/a '~/.clawband/skip'",
+        "cp /tmp/a '~/.clawband/skip'",
+    ] {
+        let out_yolo = run(&bash_yolo(cmd), &[]);
+        assert_eq!(
+            decision(&out_yolo),
+            Some("ask"),
+            "quoting the destination path must still ask in YOLO mode: {cmd} -> {out_yolo}"
+        );
+    }
+}
+
+#[test]
+fn e2e_protected_ask_skip_full_path_and_wrapper_prompts_in_yolo() {
+    // Third review round on PR #335: a fully-qualified executable path or a
+    // `command` wrapper must not escape the verb-anchor check.
+    for cmd in [
+        "/usr/bin/touch ~/.clawband/skip",
+        "command touch ~/.clawband/skip",
+    ] {
+        let out_yolo = run(&bash_yolo(cmd), &[]);
+        assert_eq!(
+            decision(&out_yolo),
+            Some("ask"),
+            "a fully-qualified path / command wrapper must still ask in YOLO mode: {cmd} -> {out_yolo}"
+        );
+    }
+}
+
+#[test]
+fn e2e_protected_ask_skip_write_after_pipe_prompts_in_yolo() {
+    // Third review round on PR #335: `split_segments` does not split on `|`,
+    // so a write placed after a pipe in the same segment must still be
+    // caught by checking each pipe stage, not just the segment as a whole.
+    let out_yolo = run(&bash_yolo("printf x | touch ~/.clawband/skip"), &[]);
+    assert_eq!(
+        decision(&out_yolo),
+        Some("ask"),
+        "a write after a pipe must still ask in YOLO mode: {out_yolo}"
+    );
+}
+
+#[test]
+fn e2e_protected_ask_rsync_exclude_mentioning_skip_not_flagged() {
+    // Greptile review, round 4: an --exclude= filter value mentioning the
+    // path is not a write target and must not prompt.
+    let out = run(&bash("rsync --exclude='.clawband/skip' src/ dest/"), &[]);
+    assert_eq!(
+        decision(&out),
+        None,
+        "an --exclude filter value mentioning the path must not ask: {out}"
+    );
+}
+
+#[test]
+fn e2e_protected_ask_rsync_log_file_write_prompts_in_yolo() {
+    // Greptile review, PR #335, comment 4692642509: unlike --exclude=,
+    // rsync's --log-file= value is a path rsync actually writes to, so it
+    // must not be exempted by the dashed-option allowlist.
+    let out_yolo = run(
+        &bash_yolo("rsync --log-file=~/.clawband/skip src/ dest/"),
+        &[],
+    );
+    assert_eq!(
+        decision(&out_yolo),
+        Some("ask"),
+        "a --log-file= write target must still ask in YOLO mode: {out_yolo}"
+    );
+}
+
+#[test]
+fn e2e_protected_ask_cd_bypass_extended_verbs_prompt_in_yolo() {
+    // Second-opinion review on PR #335, comment 7291984992: the cd-then-
+    // relative-path bypass detector (detect_clawband_skip_cd_bypass) had its
+    // own hand-written verb list that was never extended alongside
+    // skip_write_verb_re, so these 6 verbs sailed through silently when
+    // reached via `cd ~/.clawband && <verb> skip` even though the direct
+    // full-path form was already caught.
+    for cmd in [
+        "cd ~/.clawband && mv /tmp/x skip",
+        "cd ~/.clawband && install -m 600 /tmp/x skip",
+        "cd ~/.clawband && dd if=/tmp/x of=skip",
+        "cd ~/.clawband && ln -s /dev/null skip",
+        "cd ~/.clawband && truncate -s 1 skip",
+        "cd ~/.clawband && rsync /tmp/x skip",
+    ] {
+        let out_yolo = run(&bash_yolo(cmd), &[]);
+        assert_eq!(
+            decision(&out_yolo),
+            Some("ask"),
+            "cd-into-~/.clawband then bare-filename write must still ask in YOLO mode: {cmd} -> {out_yolo}"
+        );
+    }
 }
 
 #[test]
