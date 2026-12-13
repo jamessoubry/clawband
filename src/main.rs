@@ -972,7 +972,7 @@ fn shell_dequote_literal(s: &str) -> String {
         Double,
     }
 
-    let mut result = String::new();
+    let mut result = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     let mut state = State::Unquoted;
     while let Some(c) = chars.next() {
