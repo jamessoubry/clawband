@@ -5455,6 +5455,35 @@ fn e2e_builtin_allow_backslash_escaped_output_flag_not_blessed() {
 }
 
 #[test]
+fn e2e_builtin_allow_ansi_c_quoted_flag_not_blessed() {
+    // Second-opinion review on PR #338: bash decodes `$'\x2dO...'` to
+    // `-O...` and git runs the pager. The flag is assembled by the shell, so
+    // the blessed entry must not apply to a command that expands.
+    for cmd in [
+        r"git grep $'\x2dO/bin/sh' foo",
+        "git grep $'-O/bin/sh' foo",
+        "git log $'--output=/tmp/x'",
+    ] {
+        let out = run(&bash(cmd), &[]);
+        assert_ne!(
+            decision(&out),
+            Some("allow"),
+            "ANSI-C quoted flag must not be blessed: {cmd}: {out}"
+        );
+    }
+}
+
+#[test]
+fn e2e_builtin_allow_single_quoted_dollar_still_blessed() {
+    let out = run(&bash("git grep 'foo$' bar"), &[]);
+    assert_eq!(
+        decision(&out),
+        Some("allow"),
+        "a `$` inside single quotes is literal: {out}"
+    );
+}
+
+#[test]
 fn e2e_builtin_allow_git_grep_only_matched_longform_still_blessed() {
     let out = run(&bash("git grep --only-matched foo"), &[]);
     assert_eq!(

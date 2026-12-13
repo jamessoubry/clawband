@@ -814,11 +814,41 @@ impl Pattern {
 
     fn matches(&self, text: &str) -> bool {
         self.re.is_match(text)
-            && !self
-                .exclude
-                .as_ref()
-                .is_some_and(|ex| ex.is_match(text) || ex.is_match(&shell_dequote_literal(text)))
+            && !self.exclude.as_ref().is_some_and(|ex| {
+                ex.is_match(text)
+                    || ex.is_match(&shell_dequote_literal(text))
+                    // An expansion can build a dangerous flag at runtime
+                    // (`$'\x2dO...'`, `${x}=...`, `$(echo -O)...`), which no
+                    // regex over the written text can see. Fail closed: a
+                    // blessed command with an exclude must be plain text.
+                    || has_unquoted_expansion(text)
+            })
     }
+}
+
+/// True when `s` contains a `$` or backtick that the shell would expand —
+/// i.e. one that is not inside single quotes and not backslash-escaped.
+/// Covers `$var`, `${var}`, `$(...)`, backticks and ANSI-C `$'...'`.
+///
+/// Used by [`Pattern::matches`] to refuse the blessed allow-list for any
+/// command whose flags could be assembled at runtime, since an `exclude`
+/// regex only sees the command as written (second-opinion review on PR #338:
+/// `git grep $'\x2dO<cmd>' foo` ran the pager and was auto-allowed).
+fn has_unquoted_expansion(s: &str) -> bool {
+    let mut chars = s.chars();
+    let (mut single, mut double) = (false, false);
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '\\' if !single => {
+                chars.next();
+            }
+            '$' | '`' if !single => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Removes quote *syntax* from `s` — the `'`/`"` delimiters a shell would
@@ -17594,6 +17624,69 @@ mod tests {
         assert_eq!(shell_dequote_literal(r#""a\"b""#), r#"a"b"#);
         assert_eq!(shell_dequote_literal(r#""a\$b""#), "a$b");
         assert_eq!(shell_dequote_literal(r#""a\nb""#), r"a\nb");
+    }
+
+    #[test]
+    fn has_unquoted_expansion_detects_runtime_assembly() {
+        for s in [
+            "git grep $'-O/bin/sh' foo",
+            r"git grep $'\x2dO/bin/sh' foo",
+            "git log $'--output=/tmp/x'",
+            "git grep ${x}=/bin/sh foo",
+            "git grep $x foo",
+            "git grep $(echo -O)/bin/sh foo",
+            "git grep `echo -O`/bin/sh foo",
+            r#"git grep "$x" foo"#,
+        ] {
+            assert!(has_unquoted_expansion(s), "should flag expansion: {s}");
+        }
+    }
+
+    #[test]
+    fn has_unquoted_expansion_ignores_literal_dollars() {
+        for s in [
+            "git grep 'foo$' bar",
+            r"git grep -e 'a\$b' x",
+            r"git grep \$HOME x",
+            r#"git grep "\$HOME" x"#,
+            "git grep '$(not run)' x",
+            "git grep -n foo",
+        ] {
+            assert!(!has_unquoted_expansion(s), "should not flag: {s}");
+        }
+    }
+
+    #[test]
+    fn builtin_allow_runtime_assembled_flags_not_blessed() {
+        // Second-opinion review on PR #338: the shell builds the flag from
+        // an expansion, so no regex over the written text can see it. The
+        // sentinel-confirmed forms below all executed the pager / wrote the
+        // file under real bash + git.
+        let al = builtin_allow();
+        for cmd in [
+            "git grep $'-O/bin/sh' foo",
+            r"git grep $'\x2dO/bin/sh' foo",
+            r"git grep \-O/bin/sh foo",
+            "git grep ${x}=/bin/sh foo",
+            "git log $'--output=/tmp/x'",
+            "git log --output=$(echo /tmp/x)",
+        ] {
+            assert!(
+                !al.iter().any(|p| p.matches(cmd)),
+                "runtime-assembled flag must not be blessed: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_allow_single_quoted_dollar_still_blessed() {
+        let al = builtin_allow();
+        for cmd in ["git grep 'foo$' bar", "git grep -e 'a\\$b' x"] {
+            assert!(
+                al.iter().any(|p| p.matches(cmd)),
+                "a `$` inside single quotes is literal and must stay blessed: {cmd}"
+            );
+        }
     }
 
     #[test]
